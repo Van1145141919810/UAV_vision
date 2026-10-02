@@ -12,6 +12,7 @@ OBSERVE_SEGMENTS = frozenset(("commit", "dash", "brake"))
 _LIFTOFF_CONFIRM_S = 0.15
 _TAKEOFF_DISAGREEMENT_S = 0.20
 _TAKEOFF_RANGE_PROGRESS_M = 0.05
+_LASER_STALL_S = 1.5   # 激光辅助起飞：命令爬升时激光高度多久没涨够 5 cm 判卡住
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class HeightPolicy:
         self._assist_reference = None
         self._correction = None
         self._takeoff_progress = None
+        self._laser_hist = None
         self._ground_slant_limits = None
         self._bootstrap = None
         self._takeoff_start = None
@@ -137,6 +139,7 @@ class HeightPolicy:
             self._stage = stage
             self._stable = self._violation = self._assist_reference = self._correction = None
             self._takeoff_progress = None
+            self._laser_hist = None
             if phase == "takeoff":
                 self._liftoff_sample = self._lifted_at = self._takeoff_disagreement_since = None
 
@@ -162,8 +165,27 @@ class HeightPolicy:
             self.decision = Decision("local_z", "phase_exempt")
         return self.decision
 
+    def _laser_rate(self, obs):
+        """激光离地高度变化率 (m/s)，取最近约 0.4 s 的样本。
+
+        `agl_takeoff=激光辅助` 时起飞阶段只用这一路：PX4 局部 Z 会被桨叶下洗 /
+        气压计吹偏（实测偏高 2 m 量级），不能拿它当起飞高度参照。
+        """
+        h = self._laser_hist
+        if h is None:
+            self._laser_hist = [(obs.stamp_s, obs.clearance_m)]
+            return 0.0
+        h.append((obs.stamp_s, obs.clearance_m))
+        while len(h) > 2 and obs.stamp_s - h[0][0] > 0.40:
+            h.pop(0)
+        span = h[-1][0] - h[0][0]
+        if span <= 0.05 or span > 0.60:
+            return 0.0
+        return (h[-1][1] - h[0][1]) / span
+
     def _takeoff(self, now, obs, estimate, reference):
         c = self.config
+        laser_only = c.laser_takeoff
         if not estimate.valid:
             return self.fault("estimate_invalid")
         if self.decision.state == "takeoff_reached":
@@ -175,7 +197,11 @@ class HeightPolicy:
             return self.fault("range_" + reason)
         height = source.clearance_m
         z = estimate.position[2]
-        upward = max(0.0, estimate.velocity[2])
+        if laser_only and obs is not None and obs.valid:
+            # 激光测的变化率封顶到指令爬升上限（样本稀疏时不能当成真实速度）。
+            upward = min(max(0.0, self._laser_rate(obs)), c.takeoff_vz_max)
+        else:
+            upward = max(0.0, estimate.velocity[2])
         takeoff_max = c.resolved_takeoff_max_m(self.takeoff_h)
         if height + upward ** 2 >= takeoff_max - c.agl_margin_m:
             return self.fault("takeoff_upper_limit")
@@ -232,21 +258,30 @@ class HeightPolicy:
             if height + upward ** 2 >= takeoff_max - c.agl_margin_m:
                 return self.fault("takeoff_upper_limit")
 
-        fault = self._motion_fault(1, z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)
-        if fault is not None:
-            return self.fault(fault)
+        if not laser_only:
+            # 局部 Z 起飞：保留 PX4 高度与激光的交叉校验。
+            fault = self._motion_fault(1, z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)
+            if fault is not None:
+                return self.fault(fault)
         error = self.takeoff_h - ((height - start_height) if c.laser_takeoff else (z - start_z))
+        # 激光辅助起飞：到位只看激光高度稳定（+ 倾角），不再要求 PX4 速度估计 "settled"
+        # （气压计被下洗吹偏时 PX4 |vz| 会一直 >0.15，永远到不了位）。
+        stable_ok = (estimate.tilt_deg <= 15.0) if laser_only else estimate.settled
         if self._window(now, obs, height,
-                        self.takeoff_lifted and abs(error) <= self.takeoff_tolerance and estimate.settled,
+                        self.takeoff_lifted and abs(error) <= self.takeoff_tolerance and stable_ok,
                         self.takeoff_dwell):
             self.takeoff_z = z
             return Decision("takeoff_reached", "target_reached", 0.0)
         if error < -2 * self.takeoff_tolerance:
             return self.fault("takeoff_overshoot")
         vz = max(-min(0.20, c.agl_vz_max), min(c.takeoff_vz_max, 2.0 * error))
-        if self._check_reversal(now, 1 if vz > 0.0 else 0, z, height):
+        if self._check_reversal(now, 1 if vz > 0.0 else 0, height if laser_only else z, height):
             return self.fault("height_motion_reversed")
-        if self._range_stalled(now, height, estimate.velocity[2], vz):
+        if laser_only:
+            # 激光辅助起飞：离地后命令爬升，但激光高度 1.5 s 内没涨 ≥5 cm → 测距卡住。
+            if self.takeoff_lifted and self._laser_stalled(now, height, vz):
+                return self.fault("takeoff_range_stalled")
+        elif self._range_stalled(now, height, estimate.velocity[2], vz):
             return self.fault("takeoff_range_stalled")
         state = "laser_takeoff" if c.laser_takeoff else "local_z_takeoff"
         reason = "waiting_for_liftoff" if not self.takeoff_lifted else ("rising" if vz >= 0.0 else "settling")
@@ -314,6 +349,20 @@ class HeightPolicy:
         travelled = max(0.0, travelled + measured_vz * min(max(now - last, 0.0), 0.2))
         self._takeoff_progress = (now, start_height, travelled)
         return travelled - (height - start_height) > max(0.15, self.config.agl_margin_m)
+
+    def _laser_stalled(self, now, height, command_vz):
+        """激光辅助起飞：命令爬升时，激光高度在 _LASER_STALL_S 内没涨够 5 cm 判卡住。"""
+        if command_vz <= 0.0:
+            self._takeoff_progress = None
+            return False
+        if self._takeoff_progress is None:
+            self._takeoff_progress = (now, height)
+            return False
+        started, start_height = self._takeoff_progress
+        if height - start_height >= _TAKEOFF_RANGE_PROGRESS_M:
+            self._takeoff_progress = (now, height)
+            return False
+        return now - started >= _LASER_STALL_S
 
     def _land(self, now, obs, estimate):
         c = self.config
