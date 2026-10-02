@@ -29,20 +29,18 @@ set -u
 #   roslaunch geometric_controller captain.launch &
 #   roslaunch gimbal_controller gimbal_controller.launch &
 # 放在窗口存在检查之前：窗口已存在时也要执行清理（幂等）。
-# 进程都是当前用户 (visbot) 起的 → 不用 sudo；pgrep 不会匹配到自己（用 sudo 时父进程命令行带 pattern 会误报"已清理"）
+# 这些进程开机时可能是 root 起的（visbot 直接 pkill 会 "Operation not permitted"）→ 先 pgrep 取 PID 再 sudo -n kill。
+# 不用 pkill -f：sudo 的父进程命令行带着 pattern 会自匹配、误报"已清理"。
 for pat in "roslaunch ego_planner" "roslaunch geometric_controller" "roslaunch gimbal_controller" \
            "ego_planner_node" "traj_server" "waypoint_generator" "odom_visualization" \
            "geometric_controller_node" "gimbal_controller_node"; do
-    if pgrep -f "$pat" >/dev/null 2>&1; then
-        pkill -f "$pat" >/dev/null 2>&1 && echo "[main] 已清理: $pat"
+    pids=$(pgrep -f "$pat" | tr '\n' ' ')
+    if [ -n "${pids// /}" ]; then
+        if sudo -n kill -TERM $pids 2>/dev/null || kill -TERM $pids 2>/dev/null; then
+            echo "[main] 已清理: $pat (PID $pids)"
+        fi
     fi
 done
 
 if uav_window_exists "main"; then
-    echo "[uav] 窗口 'main' 已存在（session: ${UAV_SESSION}），不做任何操作。"
-    exit 0
-fi
-
-uav_prompt_var PROJ_DIR "项目路径" "$DEFAULT_PROJ_DIR"
-PROJ_DIR="$(uav_expand_path "$PROJ_DIR")"
-uav_launch_window "main" "$PROJ_DIR" || true
+    echo "[uav] 窗口 'main' 已存在（session: ${UAV_SESSION
