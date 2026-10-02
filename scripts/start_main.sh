@@ -18,7 +18,9 @@ if ! uav_parse_args "$@"; then
     exit 0
 fi
 
+set +u          # ROS setup.bash 里有未定义变量，set -u 下会炸
 uav_source_ros
+set -u
 
 # 清理"抢设定点"的规划/控制栈（保留 VINS ✓）。
 # 这些进程会发 /mavros/setpoint_raw/local 抢设定点，并占用 CPU（ego_planner ~10%）；
