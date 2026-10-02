@@ -165,6 +165,11 @@ class HeightPolicy:
             self.decision = Decision("local_z", "phase_exempt")
         return self.decision
 
+    @staticmethod
+    def _still_ok(estimate):
+        """静止判定（不含 PX4 竖直速度）：气压计偏时 |vz| 会一直不归零，不能作为到位/恢复条件。"""
+        return hypot(*estimate.velocity[:2]) <= 0.35 and estimate.tilt_deg <= 15.0
+
     def _laser_rate(self, obs):
         """激光离地高度变化率 (m/s)，取最近约 0.4 s 的样本。
 
@@ -266,7 +271,7 @@ class HeightPolicy:
         error = self.takeoff_h - ((height - start_height) if c.laser_takeoff else (z - start_z))
         # 激光辅助起飞：到位只看激光高度稳定（+ 倾角），不再要求 PX4 速度估计 "settled"
         # （气压计被下洗吹偏时 PX4 |vz| 会一直 >0.15，永远到不了位）。
-        stable_ok = (estimate.tilt_deg <= 15.0) if laser_only else estimate.settled
+        stable_ok = self._still_ok(estimate) if laser_only else estimate.settled
         if self._window(now, obs, height,
                         self.takeoff_lifted and abs(error) <= self.takeoff_tolerance and stable_ok,
                         self.takeoff_dwell):
@@ -365,6 +370,7 @@ class HeightPolicy:
         return now - started >= _LASER_STALL_S
 
     def _land(self, now, obs, estimate):
+        """激光辅助降落：只用下视测距（PX4 局部 Z 被气压计吹偏时不参与判定）。"""
         c = self.config
         if self.decision.state == "land_handoff":
             return self.decision
@@ -372,23 +378,21 @@ class HeightPolicy:
             if self._assist_reference is None and obs.reason == "above_calibrated_range":
                 return Decision("land_handoff", "above_laser_range", 0.0)
             return self.fault("range_" + obs.reason)
-        height, z = obs.clearance_m, estimate.position[2]
+        height = obs.clearance_m
         if self._assist_reference is None:
-            self._assist_reference = (z, height)
-        fault = self._motion_fault(-1, z, height)
-        if fault is not None:
-            return self.fault(fault)
+            self._assist_reference = (estimate.position[2], height)
 
         remaining = height - c.agl_land_handoff_m
         near_ground = remaining <= 0.02
-        if self._window(now, obs, height, near_ground and estimate.settled, 0.20, tolerance=0.05):
+        stable_ok = self._still_ok(estimate)
+        if self._window(now, obs, height, near_ground and stable_ok, 0.20, tolerance=0.05):
             return Decision("land_handoff", "near_ground", 0.0)
-        descent = max(0.0, -estimate.velocity[2])
+        descent = max(0.0, -self._laser_rate(obs))
         if remaining <= 0.02 + descent ** 2:
             self._correction = None
             return Decision("land_settling", "confirming_near_ground", 0.0)
         vz = -min(c.agl_vz_max, max(0.08, remaining))
-        if self._check_reversal(now, -1, z, height):
+        if self._check_reversal(now, -1, height, height):
             return self.fault("height_motion_reversed")
         return Decision("laser_landing", "descending", vz)
 
@@ -420,7 +424,7 @@ class HeightPolicy:
         if c.lower is None and c.upper is None:
             return Decision("observe", "no_limits")
         if self._rearm is not None:
-            ready = self._window(now, obs, obs.clearance_m, obs.valid and estimate.valid and estimate.settled,
+            ready = self._window(now, obs, obs.clearance_m, obs.valid and estimate.valid and self._still_ok(estimate),
                                  c.agl_stable_s)
             if not ready:
                 if running and now - self._rearm >= c.agl_hold_s:
@@ -436,7 +440,7 @@ class HeightPolicy:
 
         height = obs.clearance_m
         low, high = c.lower, c.upper
-        vz = estimate.velocity[2]
+        vz = self._laser_rate(obs)          # 只用激光变化率（PX4 vz 会被气压计吹偏）
         # 瞬时越界或直逼边界时立即制动。带内预警要求持续观测。
         predicted = height + vz * abs(vz)  # 0.5 m/s² 保守估算
         side = ("below_min" if low is not None and min(height, predicted) <= low + c.agl_margin_m
@@ -469,14 +473,14 @@ class HeightPolicy:
         else:
             speed = 0.0
         direction = 1 if speed > 0.0 else -1 if speed < 0.0 else 0
-        # 横移尚未刹住时，净空可能因光斑扫过台阶而变化。此时用 Z 判定反向。
+        # 横移尚未刹住时，净空可能因光斑扫过台阶而变化。此时只用激光高度判定反向。
         height_for_reversal = height if hypot(*estimate.velocity[:2]) <= 0.35 and estimate.tilt_deg <= 15 else None
-        if self._check_reversal(now, direction, estimate.position[2], height_for_reversal):
+        if self._check_reversal(now, direction, height, height_for_reversal):
             if running:
                 return self.fault("height_motion_reversed")
             self._holding = self._violation = self._stable = self._correction = None
             return Decision("observe", "height_motion_reversed")
-        if self._window(now, obs, height, speed == 0.0 and estimate.settled, c.agl_stable_s):
+        if self._window(now, obs, height, speed == 0.0 and self._still_ok(estimate), c.agl_stable_s):
             if running:
                 return Decision("ready", original_side, 0.0, True)
             self._holding = self._violation = self._stable = None

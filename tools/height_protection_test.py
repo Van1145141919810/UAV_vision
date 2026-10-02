@@ -74,7 +74,9 @@ class PolicyTest(unittest.TestCase):
 
     def test_upper_anticipates_velocity_and_lower_can_recover(self):
         p = self.policy(agl_min_enable="启用")
-        d = self.tick(p, 0, 2.33, vz=0.5)
+        # 只用激光变化率做预测（PX4 vz 会被气压计吹偏）：需要两次观测给出上升趋势
+        self.tick(p, 0, 2.15)
+        d = self.tick(p, 0.4, 2.33)
         self.assertLess(d.vz, 0)
         p = self.policy(agl_min_enable="启用")
         self.assertEqual(self.tick(p, 0, 0.72).state, "pending")
@@ -255,7 +257,9 @@ class PolicyTest(unittest.TestCase):
 
     def test_laser_descent_brakes_before_handoff_and_delegates_above_range(self):
         p = self.policy(agl_landing="激光辅助")
-        d = self.tick(p, 0, .51, phase="descend", z=.27, vz=-.4)
+        # 只用激光变化率估下降速度（PX4 vz 会被气压计吹偏）：两次观测给出下降趋势
+        self.tick(p, 0, .65, phase="descend", z=.41)
+        d = self.tick(p, 0.4, .51, phase="descend", z=.27)
         self.assertEqual((d.state, d.vz), ("land_settling", 0.0))
         p = self.policy(agl_landing="激光辅助")
         obs = replace(observation(0, 6.0), valid=False, reason="above_calibrated_range")
