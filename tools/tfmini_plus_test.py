@@ -61,6 +61,18 @@ class TFminiPlusTest(unittest.TestCase):
             with self.subTest(limits=limits), self.assertRaises(ValueError):
                 TFminiPlusLimits(*limits)
 
+    def test_accepts_below_spec_window_and_flags_it(self):
+        # 2026-12-03：低净空装机（机腹离地 2~5 cm）需要把测距窗口伸进手册的近端盲区。
+        # 允许配置到 ABSOLUTE_MIN_DISTANCE_CM，但 below_spec 必须标出来，
+        # 由观测层要求显式 allow_below_spec 才放行。
+        limits = TFminiPlusLimits(2, 1200, 100)
+        self.assertTrue(limits.below_spec)
+        self.assertFalse(TFminiPlusLimits(10, 1200, 100).below_spec)
+        with self.assertRaises(ValueError):
+            TFminiPlusLimits(1, 1200, 100)
+        samples = TFminiPlusParser(limits).feed(make_frame(2, 3000))
+        self.assertEqual([(s.status, s.distance_m) for s in samples], [("ok", 0.02)])
+
     def test_bench_tool_reports_custom_limits_in_csv(self):
         class Port:
             def __init__(self, data):
@@ -254,7 +266,7 @@ class RangeNodeTest(unittest.TestCase):
 
     def test_reject_bad_node_config(self):
         cases = ({'mode': 'bad'}, {'baud': True}, {'publish_hz': 120}, {'max_sample_age_s': 0.001},
-                 {'min_distance_cm': 9}, {'min_strength': 100.1}, {'frame_id': ''},
+                 {'min_distance_cm': 1}, {'min_strength': 100.1}, {'frame_id': ''},
                  {'diagnostics_hz': float('nan')}, {'field_of_view_rad': 5.0})
         for values in cases:
             with self.subTest(values=values), self.assertRaises(ValueError):

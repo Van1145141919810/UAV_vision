@@ -8,7 +8,7 @@ from typing import Callable, Optional, Tuple
 
 from vb09.flight.height_config import TakeoffBootstrap
 from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig
-from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
+from vb09.perception.tfmini_plus import ABSOLUTE_MIN_DISTANCE_CM, HARDWARE_MIN_DISTANCE_CM
 
 
 @dataclass(frozen=True)
@@ -63,10 +63,24 @@ def start_ground_clearance(ros):
     range_frame_id = _name(settings.pop('range_frame_id', 'tfmini_plus_down'), 'range_frame_id')
     control_limits = _limits(settings.pop('control_limits_m', None), 'ground_clearance.control_limits_m')
     ground_slant = _limits(settings.pop('ground_slant_limits_m', None), 'ground_clearance.ground_slant_limits_m')
-    minimum = HARDWARE_MIN_DISTANCE_CM / 100
-    reliable_slant = settings.pop('reliable_slant_min_m', minimum)
+    allow_below_spec = settings.pop('allow_below_spec', False)
+    if type(allow_below_spec) is not bool:
+        raise ValueError('ground_clearance.allow_below_spec 必须是布尔值')
+    # 2026-12-03：手册标注 0~10 cm 为近端盲区。低净空装机（机腹离地 2~5 cm）
+    #   取不到 10 cm 以上的静置距离，只能显式 allow_below_spec=true 接受精度不保证。
+    #   不显式给 reliable_slant_min_m 时按手册规格值（10 cm）走，老配置行为不变。
+    minimum = ABSOLUTE_MIN_DISTANCE_CM / 100
+    spec_minimum = HARDWARE_MIN_DISTANCE_CM / 100
+    reliable_slant = settings.pop('reliable_slant_min_m', spec_minimum)
     if type(reliable_slant) not in (int, float) or not minimum <= reliable_slant < float('inf'):
-        raise ValueError('ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 的近端规格')
+        raise ValueError(f'ground_clearance.reliable_slant_min_m 须至少为 {minimum:.2f} m')
+    below_spec = (reliable_slant < spec_minimum
+                  or (control_limits is not None and control_limits[0] < spec_minimum)
+                  or (ground_slant is not None and ground_slant[0] < spec_minimum))
+    if below_spec and not allow_below_spec:
+        raise ValueError(
+            f'ground_clearance 的静置距离落在 TFmini Plus 近端盲区（< {spec_minimum:.2f} m）；'
+            '接受"精度不保证"必须同时设 ground_clearance.allow_below_spec=true')
     bootstrap_settings = settings.pop('bootstrap', None)
     observer = GroundClearance(GroundClearanceConfig(**settings))
 
@@ -152,6 +166,11 @@ def start_ground_clearance(ros):
         raise
 
     ros.loginfo(f'离地观测已启用，测距 {range_topic}，姿态 {attitude_topic}')
+    if below_spec:
+        ros.logwarn(
+            f'离地观测工作在 TFmini Plus 近端盲区（< {spec_minimum:.2f} m）：'
+            '手册明确该区间数据不可靠，已按 ground_clearance.allow_below_spec=true 放行；'
+            '起飞基准与低空净空须以现场实测为准')
 
     def snapshot():
         return observer.snapshot(ros.Time.now().to_sec())

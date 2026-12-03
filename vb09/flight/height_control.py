@@ -20,6 +20,13 @@ from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
 
 PX4_HEIGHT_PARAMS = ("EKF2_HGT_MODE", "EKF2_RNG_AID", "MPC_ALT_MODE", "COM_OBL_RC_ACT", "COM_OF_LOSS_T")
 
+# 2026-12-03：标定窗口边界比较的容差。
+#   Range.range 是 float32，2 cm 实际存成 0.019999999552965164。现场把
+#   control_limits_m 下限设成 0.02 时，`0.0199999 < 0.02` 为真 → 每帧都判
+#   below_calibrated_range → 起飞基准永远采不到。1 mm 的容差即可消除这类
+#   边界误判，又不会放过真实的越界。
+_LIMIT_EPS_M = 1e-3
+
 
 class HeightFault(RuntimeError):
     pass
@@ -79,9 +86,9 @@ class HeightControl:
             if obs.slant_m is None or obs.slant_m < self.reliable_slant_min:
                 return replace(obs, valid=False, reason="below_reliable_slant")
             if self.limits is not None:
-                if obs.clearance_m < self.limits[0]:
+                if obs.clearance_m < self.limits[0] - _LIMIT_EPS_M:
                     return replace(obs, valid=False, reason="below_calibrated_range")
-                if obs.clearance_m > self.limits[1]:
+                if obs.clearance_m > self.limits[1] + _LIMIT_EPS_M:
                     return replace(obs, valid=False, reason="above_calibrated_range")
         return obs
 
@@ -156,7 +163,7 @@ class HeightControl:
             obs = self._observe_bootstrap() if boot is not None else self.observe()
             estimate = self.estimate(rospy.Time.now())
             trusted = (obs.valid and estimate.valid and estimate.settled and
-                       (boot is not None or ground_slant[0] <= obs.slant_m <= ground_slant[1]))
+                       (boot is not None or ground_slant[0] - _LIMIT_EPS_M <= obs.slant_m <= ground_slant[1]))
             if not trusted or reset_count != estimate.reset_count:
                 reset_count = estimate.reset_count
                 samples.clear()
@@ -172,7 +179,7 @@ class HeightControl:
                     if max(heights) - min(heights) <= 0.05:
                         baseline = sum(heights) / len(heights)
                         target = baseline + C.TAKEOFF_HEIGHT
-                        if ((boot is None and baseline < lo + 0.03)
+                        if ((boot is None and baseline < lo + c.agl_baseline_margin_m)
                                 or (boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
                                 or not target + c.agl_margin_m < min(hi, c.agl_takeoff_max_m)
                                 or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT):

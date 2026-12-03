@@ -12,7 +12,13 @@ _SATURATED_STRENGTH = 65535
 
 DEFAULT_BAUD = 115200
 DEFAULT_READ_TIMEOUT_S = 0.1
+# 手册规格：0~10 cm 是近端盲区，可靠测距下限按 10 cm 计。
 HARDWARE_MIN_DISTANCE_CM = 10
+# 2026-12-03：允许现场把 min_distance_cm 配到 2 cm。
+#   小机型的机腹离地可能只有 2~5 cm，按 10 cm 的硬下限会让这类装机完全用不了
+#   离地保护（起飞基准取不到）。低于 10 cm 时精度不保证，`below_spec` 会标出来，
+#   观测层要求显式 allow_below_spec=true 才放行。
+ABSOLUTE_MIN_DISTANCE_CM = 2
 HARDWARE_MAX_DISTANCE_CM = 1200
 HARDWARE_MIN_STRENGTH = 100
 
@@ -26,10 +32,17 @@ class TFminiPlusLimits:
     min_strength: int = HARDWARE_MIN_STRENGTH
 
     def __post_init__(self):
-        if not HARDWARE_MIN_DISTANCE_CM <= self.min_distance_cm < self.max_distance_cm <= HARDWARE_MAX_DISTANCE_CM:
-            raise ValueError(f"测距窗口须满足 {HARDWARE_MIN_DISTANCE_CM} <= min < max <= {HARDWARE_MAX_DISTANCE_CM} cm")
+        if not ABSOLUTE_MIN_DISTANCE_CM <= self.min_distance_cm < self.max_distance_cm <= HARDWARE_MAX_DISTANCE_CM:
+            raise ValueError(
+                f"测距窗口须满足 {ABSOLUTE_MIN_DISTANCE_CM} <= min < max <= {HARDWARE_MAX_DISTANCE_CM} cm"
+                f"（低于 {HARDWARE_MIN_DISTANCE_CM} cm 属手册近端盲区，精度不保证）")
         if not HARDWARE_MIN_STRENGTH <= self.min_strength < _SATURATED_STRENGTH:
             raise ValueError(f"信号强度门限须满足 {HARDWARE_MIN_STRENGTH} <= min < {_SATURATED_STRENGTH}")
+
+    @property
+    def below_spec(self) -> bool:
+        """测距窗口伸进了手册的近端盲区（min_distance_cm < 10 cm）。"""
+        return self.min_distance_cm < HARDWARE_MIN_DISTANCE_CM
 
 
 DEFAULT_LIMITS = TFminiPlusLimits()

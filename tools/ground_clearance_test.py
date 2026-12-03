@@ -79,7 +79,7 @@ class GroundClearanceTelemetryTest(unittest.TestCase):
         config.derive()
         bind_defaults()
         self.ros = SimpleNamespace(
-            get_param=Mock(return_value={}), Subscriber=Mock(), loginfo=Mock(),
+            get_param=Mock(return_value={}), Subscriber=Mock(), loginfo=Mock(), logwarn=Mock(),
             Time=SimpleNamespace(now=lambda: self.stamp(10.02)),
         )
 
@@ -132,6 +132,7 @@ class GroundClearanceTelemetryTest(unittest.TestCase):
         self.ros.resolve_name = lambda topic: topic
         self.ros.get_param.return_value = {
             'enabled': True, 'ground_slant_limits_m': [.04, .06], 'control_limits_m': [.23, 4.0],
+            'allow_below_spec': True,
             'sensor_offset_flu_m': [0, 0, -.13], 'sensor_to_body_quat_xyzw': list(pitch(90)),
             'bootstrap': {
                 'range_topic': '/test/independent_range', 'range_frame_id': 'reference_down',

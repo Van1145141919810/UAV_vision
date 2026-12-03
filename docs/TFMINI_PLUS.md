@@ -36,6 +36,22 @@ rostopic echo /diagnostics
 - `/diagnostics` 的类型为 `diagnostic_msgs/DiagnosticArray`，状态项名称为节点的 ROS 名称。记录最新通过校验帧的原始距离、强度、芯片温度、样本年龄和累计收帧统计。无设备或串口故障时提供错误信息。
 - 节点每次发布取最新有效帧，按单调时钟丢弃过期数据。串口故障或有效期内出现过量积压后清空数据，从新帧恢复。校验失败计数，最近的完整测距帧若为弱信号、过曝或超出有效范围，会撤销待发样本。
 
+## 近端盲区和低净空装机
+
+手册把 0~10 cm 列为探测盲区：该区间没有固定错误码，表现为三类行为。
+
+- 光强过曝时固件直接把距离置 0（`strength` 会停在饱和值 65535）。
+- 更常见的是固定的非线性偏差：10 cm 以内发射光斑与接收视场无法完全重合，读数往往比实际距离偏大，并在该错误值附近小幅抖动。
+- 目标极近且未饱和时，相位差计算可能错乱，偶尔跳到 0~1200 cm 内的异常值。
+
+因此 `min_distance_cm` 默认按规格取 10 cm。机腹离地只有 2~5 cm 的小机型取不到 10 cm 以上的静置距离，需要同时做三件事：
+
+1. 把节点的 `min_distance_cm` 降到实际静置距离。下层硬限是 `ABSOLUTE_MIN_DISTANCE_CM = 2 cm`；落在这条规格下限之下的窗口由 `TFminiPlusLimits.below_spec` 标出来。
+2. 在 `~ground_clearance` 里显式设 `allow_below_spec: true`，确认接受“精度不保证”。不设时 `start_ground_clearance` 直接报错，避免盲区数据被静默当成可靠值使用。
+3. 把 `agl_baseline_margin_m` 按现场调小（默认 0.03 m，贴边装可设 0）。这个余量原本硬编码为 3 cm：静置距离贴着规格下限（≈10 cm）时 `baseline < lo + 0.03` 永远成立，preflight 会拒绝起飞。
+
+盲区装机的验收比常规装机更严：静置读数要稳定（不能出现 0 或大跳变）、举升过程要单调、起飞后用尺子实测的离地高度核对目标值。标定窗口的边界比较带 1 mm 容差，避免 `float32` 表示的 `0.02`、`0.10` 这类边界值被判成越界（`Range.range` 是 float32，2 cm 存成 0.019999999552965164）。
+
 ## MAVROS 转发台架验收
 
 先在 `observe` 下核对已知距离、断流和拔插恢复。启用 `forward` 前，确认实际 ROS1 MAVROS 启用了 `distance_sensor` 插件，并在该实例的插件配置中加入对应订阅项。以下 `id` 为示例，应选同机未使用的编号，`PITCH_270` 对应正下视。 [MAVROS ROS1 配置示例](https://github.com/mavlink/mavros/blob/1.20.0/mavros/launch/px4_config.yaml#L126-L158)

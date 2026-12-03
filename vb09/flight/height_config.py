@@ -42,6 +42,10 @@ class HeightConfig:
     agl_stable_s: float = 0.50
     agl_hold_s: float = 6.0
     agl_vz_max: float = 0.45
+    # 2026-12-03：起飞基准（地面静置净空）允许低于装机可靠测距下限的余量。
+    #   原实现硬编码 0.03 m；低净空装机（镜头离地 2~5 cm）时这个余量物理上做不到，
+    #   会被 preflight 直接拒绝。默认保持 0.03，低净空装机现场可设 0.0。
+    agl_baseline_margin_m: float = 0.03
 
     @classmethod
     def from_knobs(cls, knobs):
@@ -120,6 +124,7 @@ HEIGHT_KNOBS = [
     _number("agl_stable_s", "恢复稳定窗口", "s", 0.20, 2.0, True),
     _number("agl_hold_s", "保护保持超时", "s", 2.0, 20.0, True),
     _number("agl_vz_max", "激光控制垂直限速", "m/s", 0.15, 0.60, True),
+    _number("agl_baseline_margin_m", "起飞基准超出可靠下限的余量", "m", 0.0, 0.20, True),
 ]
 for knob in HEIGHT_KNOBS:
     default = getattr(HeightConfig(), knob["key"])
