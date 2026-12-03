@@ -1,0 +1,606 @@
+# -*- coding: utf-8 -*-
+"""离地高度保护回放、ROS 发布流与网页档案的离线测试。"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "sim" / "stubs"), str(ROOT)]
+
+import rospy
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from mavros_msgs.msg import EstimatorStatus, ExtendedState, PositionTarget, State
+
+from vb09.flight import config as C, devices, height_control, phases
+from vb09.flight.ctx import F
+from vb09.flight.devices import SetpointState, Telemetry
+from vb09.flight.ground_clearance_input import BootstrapInput, GroundClearanceInput
+from vb09.flight.height_config import HeightConfig, TakeoffBootstrap
+from vb09.flight.height_control import HeightControl, HeightFault, RestartMission
+from vb09.flight.height_policy import Estimate, HeightPolicy
+from vb09.flight.log import build_telemetry, effective_z_setpoint, publisher_loop
+from vb09.flight.mission import MissionCtx
+from vb09.monitor import launcher
+from vb09.perception.ground_clearance import GroundClearanceObservation
+from vb09.profile.core import load_site, schema_json
+
+
+PX4_SETTINGS = dict(EKF2_HGT_MODE=3, EKF2_RNG_AID=0, MPC_ALT_MODE=0, COM_OBL_ACT=0,
+                    COM_OBL_RC_ACT=4, COM_OF_LOSS_T=1.0)
+
+
+def observation(t, height, slant=None):
+    if height is None:
+        return GroundClearanceObservation(reason="stale_range")
+    return GroundClearanceObservation(stamp_s=100.0 + t, clearance_m=height,
+                                      slant_m=height if slant is None else slant,
+                                      valid=True, reason="ok", beam_down_cos=1.0)
+
+
+def estimate(z=1.0, vz=0.0, vx=0.0, valid=True, resets=0):
+    return Estimate((0.1, -0.1, z), (vx, 0.0, vz), 0.3, 5.0, valid, resets)
+
+
+class PolicyTest(unittest.TestCase):
+    def policy(self, **knobs):
+        defaults = {"agl_mode": "启用", "agl_max_enable": "启用"}
+        config = HeightConfig(**dict(defaults, **knobs))
+        policy = HeightPolicy(config, takeoff_h=1.5, takeoff_tolerance=0.2, takeoff_dwell=0.5)
+        policy.initialize(estimate(z=0.0), baseline=0.24)
+        return policy
+
+    def tick(self, policy, t, height, segment="manual", phase="gate", **kinematics):
+        return policy.update(t, phase, segment, observation(t, height), estimate(**kinematics))
+
+    def test_default_lower_disabled_and_record_only(self):
+        p = self.policy()
+        self.assertEqual(self.tick(p, 0, 0.30).state, "local_z")
+        p = self.policy(agl_mode="只记录")
+        d = self.tick(p, 0, 2.61)
+        self.assertEqual((d.state, d.reason), ("holding", "above_max"))
+        self.assertFalse(d.blocks_mission)
+        self.assertIsNone(d.vz)
+
+    def test_upper_anticipates_velocity_and_lower_can_recover(self):
+        p = self.policy(agl_min_enable="启用")
+        d = self.tick(p, 0, 2.33, vz=0.5)
+        self.assertLess(d.vz, 0)
+        p = self.policy(agl_min_enable="启用")
+        self.assertEqual(self.tick(p, 0, 0.72).state, "pending")
+        self.assertGreater(self.tick(p, 0.16, 0.72).vz, 0)
+        self.assertEqual(self.tick(p, 0.4, 0.90).state, "holding")
+        self.assertEqual(self.tick(p, 1.0, 0.90).state, "ready")
+        self.assertTrue(p.restart())
+        self.assertEqual(self.tick(p, 1.1, 0.90).state, "local_z")
+
+    def test_protection_does_not_bypass_existing_hold_at_commit(self):
+        p = self.policy()
+        self.assertTrue(self.tick(p, 0, 2.6).blocks_mission)
+        self.assertTrue(self.tick(p, .1, 2.6, "commit").blocks_mission)
+
+    def test_commit_dash_and_brake_ignore_range_and_rearm_only_when_stable(self):
+        p = self.policy()
+        for t, seg, height in ((0, "commit", None), (1, "dash", 8.0), (2, "brake", None)):
+            d = self.tick(p, t, height, seg)
+            self.assertEqual(d.state, "observe")
+            self.assertIsNone(d.vz)
+        self.assertEqual(self.tick(p, 3, 2.6, "hold", vx=0.8).state, "rearming")
+        self.assertEqual(self.tick(p, 3.1, 2.6, "hold").state, "rearming")
+        self.assertEqual(self.tick(p, 3.7, 2.6, "hold").state, "holding")
+
+    def test_faults_latch_until_end_of_flight(self):
+        for expected, kwargs, height in (("range_stale_range", {}, None),
+                                         ("estimate_invalid", {"valid": False}, 1.2),
+                                         ("suspected_local_reset", {"resets": 1}, 1.2)):
+            with self.subTest(expected=expected):
+                p = self.policy()
+                self.assertEqual(self.tick(p, 0, height, **kwargs).reason, expected)
+                self.assertEqual(self.tick(p, 1, 1.2).reason, expected)
+                self.assertFalse(p.restart())
+        p = self.policy()
+        self.tick(p, 0, 2.6)
+        self.assertEqual(self.tick(p, 6.1, 2.6).reason, "hold_timeout")
+        p = self.policy()
+        self.tick(p, 0, 2.6)
+        self.assertEqual(self.tick(p, .7, 2.7, z=1.11).reason, "height_motion_reversed")
+
+    def test_cruise_latches_reversal_from_mid_correction_peak(self):
+        p = self.policy(agl_min_enable="启用")
+        self.assertGreater(self.tick(p, 0, .40, z=1.00).vz, 0)
+        self.assertGreater(self.tick(p, .7, .60, z=1.20, vz=.1).vz, 0)
+        self.assertEqual(self.tick(p, 1.4, .41, z=1.01, vz=-.2).reason, "height_motion_reversed")
+        self.assertFalse(p.restart())
+
+    def test_range_plateau_during_reported_climb_latches(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for i in range(15):
+            decision = self.tick(p, i * .06, .24, phase="takeoff", z=0, vz=.34)
+        self.assertEqual(decision.reason, "takeoff_range_stalled")
+        self.assertEqual(decision.vz, 0.0)
+
+    def test_takeoff_and_landing_cross_cruise_floor(self):
+        p = self.policy(agl_min_enable="启用", agl_takeoff="激光辅助", agl_landing="激光辅助")
+        self.assertEqual(self.tick(p, 0, 0.24, phase="takeoff", z=0).state, "laser_takeoff")
+        self.assertGreater(self.tick(p, 1, 0.50, phase="takeoff", z=.26).vz, 0)
+        self.tick(p, 5, 1.74, phase="takeoff", z=1.5)
+        self.assertEqual(self.tick(p, 5.6, 1.74, phase="takeoff", z=1.5).state, "takeoff_reached")
+        self.assertEqual(p.takeoff_z, 1.5)
+        self.assertLess(self.tick(p, 6, 0.75, phase="descend", z=.51).vz, 0)
+        self.assertLess(self.tick(p, 7, 0.50, phase="descend", z=.26).vz, 0)
+        self.assertEqual(self.tick(p, 8, 0.39, phase="descend", z=.15).state, "land_settling")
+        self.assertEqual(self.tick(p, 8.25, 0.39, phase="descend", z=.15).state, "land_handoff")
+        self.assertEqual(self.tick(p, 9, None, phase="descend", z=.14).state, "land_handoff")
+
+    def test_assist_rejects_early_dropout_and_untrusted_takeoff(self):
+        p = self.policy(agl_landing="激光辅助")
+        self.tick(p, 0, 0.9, phase="descend", z=.66)
+        self.assertEqual(self.tick(p, 1, None, phase="descend").reason, "range_stale_range")
+        p = self.policy(agl_takeoff="激光辅助")
+        self.assertEqual(self.tick(p, 0, 0.38, phase="takeoff", z=0).reason, "takeoff_baseline_changed")
+        p = self.policy(agl_takeoff="激光辅助")
+        self.tick(p, 0, 0.24, phase="takeoff", z=0)
+        self.assertEqual(self.tick(p, 1, 0.10, phase="takeoff", z=-.14).reason, "height_motion_reversed")
+
+    def test_laser_descent_brakes_before_handoff_and_delegates_above_range(self):
+        p = self.policy(agl_landing="激光辅助")
+        d = self.tick(p, 0, .51, phase="descend", z=.27, vz=-.4)
+        self.assertEqual((d.state, d.vz), ("land_settling", 0.0))
+        p = self.policy(agl_landing="激光辅助")
+        obs = replace(observation(0, 6.0), valid=False, reason="above_calibrated_range")
+        d = p.update(0, "descend", "", obs, estimate())
+        self.assertEqual((d.state, d.reason, d.vz), ("land_handoff", "above_laser_range", 0.0))
+
+    def boot_policy(self):
+        policy = HeightPolicy(HeightConfig(agl_takeoff="激光辅助"), 1.5, .2, .5)
+        boot = TakeoffBootstrap(max_vz_mps=.18, timeout_s=2.0, max_clearance_m=.44, agreement_m=.025)
+        policy.initialize(estimate(z=0), .15, ground_slant_limits=(.04, .06),
+                          bootstrap=boot, sensor_floor=.20, sensor_slant_min=.10)
+        return policy
+
+    def test_bootstrap_cannot_arm_laser_from_fake_ground_plateau(self):
+        p = self.boot_policy()
+        for t in (0, .2, .4, .6, .8):
+            fake = observation(t, .35, slant=.25)
+            decision = p.update(t, "takeoff", "", fake, estimate(z=0), observation(t, .15))
+            self.assertEqual((decision.state, decision.vz), ("takeoff_bootstrap", .18))
+        d = p.update(2, "takeoff", "", fake, estimate(z=0), observation(2, .15))
+        self.assertEqual(d.reason, "takeoff_range_acquire_timeout")
+
+    def test_bootstrap_uses_independent_slant_bound_and_new_matched_samples(self):
+        p = self.boot_policy()
+        self.assertEqual(p.update(0, "takeoff", "", observation(0, .35, .25),
+                                  estimate(z=0), observation(0, .15)).state, "takeoff_bootstrap")
+        # 读数彼此接近，但参考净空对应的实际斜距下界仍在近端。
+        for t in (.15, .40, .70):
+            d = p.update(t, "takeoff", "", observation(t, .245, .12),
+                         estimate(z=.08), observation(t, .23))
+            self.assertEqual(d.state, "takeoff_bootstrap")
+        # 两路同步、新鲜、且独立投影证明主光束实际离开近端。
+        fixes = ((.80, .27), (1.05, .30), (1.35, .32))
+        for t, height in fixes:
+            d = p.update(t, "takeoff", "", observation(t, height, height - .10),
+                         estimate(z=height - .18, vz=.12), observation(t, height))
+        self.assertEqual(d.state, "laser_takeoff")
+        self.assertEqual(p.baseline, .15)
+        self.assertFalse(p.bootstrap_pending)
+
+    def test_bootstrap_reference_loss_stops_climb(self):
+        p = self.boot_policy()
+        p.update(0, "takeoff", "", observation(0, .35), estimate(z=0), observation(0, .15))
+        d = p.update(.15, "takeoff", "", observation(.15, .35), estimate(z=.02), observation(.15, None))
+        self.assertEqual((d.reason, d.vz), ("range_stale_range", 0.0))
+
+    def test_laser_takeoff_slight_overshoot_settles_and_mid_climb_reversal_faults(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        self.tick(p, 0.0, 0.24, phase="takeoff", z=0.0)
+        # 略微超调 14 cm (目标 1.74 m -> 1.88 m) 时应温和回落，不死锁也不误触发反向
+        d = self.tick(p, 1.0, 1.88, phase="takeoff", z=1.64)
+        self.assertEqual(d.state, "laser_takeoff")
+        self.assertLess(d.vz, 0.0)
+        self.tick(p, 1.5, 1.74, phase="takeoff", z=1.50)
+        self.assertEqual(self.tick(p, 2.1, 1.74, phase="takeoff", z=1.50).state, "takeoff_reached")
+
+        # 爬升中段掉高 > 10 cm 应触发反向故障
+        p2 = self.policy(agl_takeoff="激光辅助")
+        self.tick(p2, 0.0, 0.24, phase="takeoff", z=0.0)
+        self.tick(p2, 0.4, 1.04, phase="takeoff", z=0.80)
+        self.assertEqual(self.tick(p2, 0.7, 0.89, phase="takeoff", z=0.65).reason, "height_motion_reversed")
+
+        # 激光卡死而局部 Z 上升应触发高度不一致
+        p3 = self.policy(agl_takeoff="激光辅助")
+        self.tick(p3, 0.0, 0.24, phase="takeoff", z=0.0)
+        self.assertEqual(self.tick(p3, 0.5, 0.24, phase="takeoff", z=0.35).reason, "height_motion_disagrees")
+
+    def test_record_only_clears_holding_on_commit_and_dropout(self):
+        p = self.policy(agl_mode="只记录")
+        self.assertEqual(self.tick(p, 0.0, 2.65).state, "holding")
+        self.assertEqual(self.tick(p, 0.1, 2.65, segment="dash").state, "observe")
+        self.assertEqual(self.tick(p, 0.2, 2.65, segment="manual").state, "rearming")
+        p2 = self.policy(agl_mode="只记录")
+        self.assertEqual(self.tick(p2, 0.0, 2.65).state, "holding")
+        self.assertEqual(self.tick(p2, 0.1, None).reason, "range_stale_range")
+        self.assertEqual(self.tick(p2, 0.2, 1.50).state, "local_z")
+
+    def test_dash_not_interrupted_by_reset_until_exit_and_phase_isolation(self):
+        p = self.policy()
+        self.assertEqual(self.tick(p, 0.0, 1.2, segment="dash", resets=1).state, "observe")
+        self.assertEqual(self.tick(p, 0.5, 1.2, segment="brake", resets=1).state, "observe")
+        self.assertEqual(self.tick(p, 1.0, 1.2, segment="hold", resets=1).reason, "suspected_local_reset")
+
+        # 仅开激光起飞、巡航保护关闭时，gate 阶段不因 reset 抢占任务
+        p_to = self.policy(agl_mode="关闭", agl_max_enable="关闭", agl_takeoff="激光辅助")
+        self.assertEqual(self.tick(p_to, 0.0, 1.2, segment="manual", resets=1).state, "local_z")
+
+    def test_narrow_band_clamps_recovery_target_inside_deadband(self):
+        # 带宽 0.52 m > 2 * (0.15 + 0.10) = 0.50 m，中点 1.26 m 位于恢复死区 [1.25, 1.27] 内
+        p = self.policy(agl_min_enable="启用", agl_min_m=1.0, agl_max_enable="启用", agl_max_m=1.52)
+        d = self.tick(p, 0.0, 0.95)
+        self.assertEqual(d.state, "holding")
+        self.assertGreater(d.vz, 0.0)
+        d_mid = self.tick(p, 0.2, 1.26)
+        self.assertEqual(d_mid.vz, 0.0)
+        self.assertEqual(self.tick(p, 0.8, 1.26).state, "ready")
+
+
+class FlightIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.obs = observation(0, 2.7)
+        self.estimate = estimate()
+        source = GroundClearanceInput(lambda: self.obs, (.12, 4.0))
+        c = HeightConfig(agl_mode="启用", agl_max_enable="启用")
+        self.control = HeightControl(c, source, lambda _: self.estimate)
+        self.sp = SetpointState()
+        self.sp.set_zhold_mode(4.0, 5.0, 3.0, 1.0, .3, .1, .5)
+        self.pub = Mock()
+
+    def publish(self, segment="manual", takeover=None):
+        self.control.publish(self.pub, self.sp, "gate", segment, takeover, False, 3.5)
+        return self.pub.publish.call_args.args[0] if self.pub.publish.called else None
+
+    def test_publisher_uses_actual_xy_hold_vz_mask_and_logs_both_packets(self):
+        with patch.multiple(F, height=self.control, setpoint=self.sp, tele=Telemetry(),
+                            phase_ref=["gate"], sub_mode_ref=["manual"]):
+            with patch.object(rospy, "is_shutdown", side_effect=[False, True]):
+                publisher_loop(self.pub)
+            msg = self.pub.publish.call_args.args[0]
+            self.assertTrue(msg.type_mask & PositionTarget.IGNORE_PZ)
+            self.assertTrue(msg.type_mask & PositionTarget.IGNORE_VX)
+            self.assertFalse(msg.type_mask & PositionTarget.IGNORE_VZ)
+            self.assertEqual((msg.position.x, msg.position.y), (0.1, -0.1))
+            self.assertLess(msg.velocity.z, 0)
+            self.assertIsNone(effective_z_setpoint())
+            with patch.object(C, "PHASE_ENVELOPE", {"_default": (1.0, 1.0)}, create=True):
+                telem = build_telemetry()
+            self.assertEqual(telem["requested_setpoint"]["pz"], 3.0)
+            self.assertIsNone(telem["setpoint"]["pz"])
+            self.assertEqual(telem["height_protection"]["latest"]["requested"]["vz"], .5)
+
+    def test_dash_keeps_original_z_position_and_feedforward(self):
+        self.obs = observation(0, None)
+        msg = self.publish("dash")
+        self.assertFalse(msg.type_mask & PositionTarget.IGNORE_PZ)
+        self.assertEqual((msg.position.z, msg.velocity.z), (3.0, .5))
+
+    def test_local_z_descent_requires_a_trusted_estimate_but_can_lose_range(self):
+        self.obs = observation(0, None)
+        self.control.publish(self.pub, self.sp, "descend", "", None, False, 3.5)
+        self.pub.publish.assert_called_once()
+        self.assertEqual(self.control.effective["pz"], 3.0)
+
+        for kwargs, reason in (({"valid": False}, "estimate_invalid"),
+                               ({"resets": 1}, "suspected_local_reset")):
+            with self.subTest(reason=reason):
+                controller = HeightControl(self.control.config, self.control.read_ground_clearance,
+                                           lambda _: estimate(**kwargs))
+                self.pub.reset_mock()
+                controller.publish(self.pub, self.sp, "descend", "", None, False, 3.5)
+                self.pub.publish.assert_not_called()
+                self.assertEqual(controller.effective["mode"], "WITHHELD")
+                with self.assertRaisesRegex(HeightFault, reason):
+                    controller.decision()
+
+    def test_mission_restarts_with_fresh_target_and_no_old_climb(self):
+        with patch("vb09.flight.height_control.time.monotonic", side_effect=[0, .1, .8, .9]):
+            self.publish()
+            self.obs = observation(.1, 2.15)
+            self.publish()
+            self.obs = observation(.8, 2.15)
+            self.publish()
+            run = SimpleNamespace(_poll_operator=Mock(), rate=Mock())
+            with patch.multiple(F, height=self.control, setpoint=self.sp):
+                with self.assertRaises(RestartMission):
+                    MissionCtx.wait_height_protection(run)
+            msg = self.publish()
+        self.assertEqual((msg.position.x, msg.position.y, msg.position.z), self.estimate.position)
+
+    def test_estimator_invalid_withholds_stale_command_and_mode_confirmation(self):
+        self.estimate = replace(self.estimate, valid=False)
+        self.assertIsNone(self.publish())
+        self.assertEqual(self.control.latest["effective"]["mode"], "WITHHELD")
+        with self.assertRaisesRegex(HeightFault, "estimate_invalid"):
+            self.control.decision()
+        tele = Telemetry()
+        state = State()
+        state.mode = "OFFBOARD"
+        tele.set_state(state)
+        def set_mode(custom_mode):
+            state_now = State()
+            state_now.mode = custom_mode
+            tele.set_state(state_now)
+            return SimpleNamespace(mode_sent=True)
+        with patch.multiple(F, height=self.control, tele=tele,
+                            takeover=[None], voluntary_land=[False], landing_handoff=[None]):
+            self.assertTrue(phases.confirm_auto_land(set_mode))
+        self.assertEqual(self.control.telemetry()["handoff"]["state"], "confirmed")
+        self.assertIsNone(self.publish())
+
+    def test_preflight_validates_px4_separation_and_calibrated_limits(self):
+        settings = PX4_SETTINGS
+        for key, value in (("EKF2_HGT_MODE", 2), ("EKF2_RNG_AID", 1), ("MPC_ALT_MODE", 1), ("COM_OBL_ACT", 2)):
+            with self.assertRaises(HeightFault):
+                self.control.preflight(dict(settings, **{key: value}))
+        self.control.limits = (.12, 2.6)
+        with self.assertRaisesRegex(HeightFault, "测距范围"):
+            self.control.preflight(settings)
+        configured = HeightControl(HeightConfig(agl_takeoff="激光辅助", agl_px4_height_source="GPS"),
+                                   None, lambda _: self.estimate)
+        with self.assertRaisesRegex(HeightFault, "期望的 GPS 不一致"):
+            configured.preflight(settings)
+
+    def test_preflight_checks_recovery_targets_against_calibrated_range(self):
+        settings = PX4_SETTINGS
+        cases = (
+            (dict(agl_min_enable="启用", agl_min_m=1.84), "下限恢复目标 2.115 m"),
+            (dict(agl_min_enable="启用", agl_min_m=1.725), "下限恢复目标 2.000 m"),
+            (dict(agl_max_enable="启用", agl_max_m=.46), "上限恢复目标 0.185 m"),
+            (dict(agl_min_enable="启用", agl_min_m=1.70), None),
+            (dict(agl_max_enable="启用", agl_max_m=.50), None),
+            (dict(agl_min_enable="启用", agl_max_enable="启用", agl_min_m=.60, agl_max_m=1.11), None),
+        )
+        for knobs, expected_error in cases:
+            with self.subTest(knobs=knobs), patch("vb09.flight.height_control.time.sleep"):
+                samples = iter(observation(t, .25) for t in (0.0, .25, .50))
+                reader = Mock(side_effect=lambda: next(samples))
+                control = HeightControl(HeightConfig(agl_mode="启用", **knobs),
+                                        GroundClearanceInput(reader, (.20, 2.0), (.23, .27)),
+                                        lambda _: self.estimate)
+                if expected_error is None:
+                    control.preflight(settings)
+                    self.assertEqual(control.policy.baseline, .25)
+                else:
+                    with self.assertRaises(HeightFault) as ctx:
+                        control.preflight(settings)
+                    self.assertIn(expected_error, str(ctx.exception))
+                    reader.assert_not_called()
+
+    def test_blind_ground_rejects_valid_looking_plateau_without_reference(self):
+        source = GroundClearanceInput(lambda: observation(0, .35, .25), (.18, 4.0), (.04, .06))
+        control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+        with self.assertRaisesRegex(HeightFault, "独立近距参考"):
+            control.preflight(PX4_SETTINGS)
+
+    def test_static_ground_band_rejects_plausible_but_wrong_ranges(self):
+        clock = Mock(side_effect=[0.0, .01, 5.0])
+        source = GroundClearanceInput(lambda: observation(0, .35, .25), (.18, 4.0), (.12, .14))
+        control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+        with patch.object(height_control, "time", SimpleNamespace(monotonic=clock, sleep=Mock())):
+            with self.assertRaisesRegex(HeightFault, "与装机距离相符"):
+                control.preflight(PX4_SETTINGS)
+
+    def test_bootstrap_preflight_uses_independent_ground_measurement(self):
+        samples = iter(observation(t, .15) for t in (0, .25, .50))
+        boot = BootstrapInput(TakeoffBootstrap(.18, 2.0, .44, .025), lambda: next(samples), lambda: True)
+        primary = Mock(return_value=observation(0, .35, .25))
+        source = GroundClearanceInput(primary, (.18, 4.0), (.04, .06), bootstrap=boot)
+        control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+        with patch("vb09.flight.height_control.time.sleep"):
+            control.preflight(PX4_SETTINGS)
+        self.assertEqual(control.policy.baseline, .15)
+        self.assertTrue(control.policy.bootstrap_pending)
+        primary.assert_not_called()
+
+    def test_local_z_takeoff_is_velocity_limited_and_agl_ceiling_stops_climb(self):
+        self.obs = observation(0, .24)
+        self.estimate = estimate(z=0)
+        self.control.config = replace(self.control.config, agl_takeoff_max_m=1.0)
+        self.control.policy.config = self.control.config
+        self.control.policy.initialize(self.estimate, .24)
+        self.control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
+        self.assertIsNone(self.control.effective["pz"])
+        self.assertEqual(self.control.effective["vz"], .45)
+        self.obs = observation(.2, 1.10)
+        self.control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
+        self.assertEqual(self.control.latest["decision"]["reason"], "takeoff_upper_limit")
+        self.assertIsNone(self.control.effective["pz"])
+        self.assertEqual(self.control.effective["vz"], 0)
+
+    def test_land_during_local_z_takeoff_blocks_old_position_target(self):
+        self.control.publish(self.pub, self.sp, "takeoff", "", None, True, 3.5)
+        self.assertEqual(self.control.effective["mode"], "XY_HOLD_VZ")
+        self.assertIsNone(self.control.effective["pz"])
+        self.assertEqual(self.control.effective["vz"], 0)
+
+    def test_pose_discontinuity_and_stale_estimator_are_observable(self):
+        tele = Telemetry()
+        vs, pose, status = TwistStamped(), PoseStamped(), EstimatorStatus()
+        now = rospy.Time.now()
+        vs.header.stamp = pose.header.stamp = now
+        pose.pose.orientation.w = 1.0
+        for field in ("attitude", "velocity_horiz", "velocity_vert", "pos_vert_abs", "pos_horiz_rel"):
+            setattr(status, field + "_status_flag", True)
+        status.pos_horiz_abs_status_flag = status.const_pos_mode_status_flag = False
+        tele.set_velocity(vs)
+        tele.set_pose(pose)
+        tele.set_estimator_status(status)
+        self.assertTrue(tele.height_estimate(now).valid)
+        jumped = PoseStamped()
+        jumped.header.stamp = now + rospy.Duration(.02)
+        jumped.pose.position.z = .30
+        jumped.pose.orientation.w = 1.0
+        tele.set_pose(jumped)
+        self.assertEqual(tele.height_estimate(jumped.header.stamp).reset_count, 1)
+        self.assertFalse(tele.height_estimate(now + rospy.Duration(3)).valid)
+
+        # 陈旧速度消息不应导致正常飞行误判为坐标跳变
+        tele2 = Telemetry()
+        old_vs = TwistStamped()
+        old_vs.header.stamp = now - rospy.Duration(2.0)
+        old_vs.twist.linear.z = 5.0
+        tele2.set_velocity(old_vs)
+        tele2.set_pose(pose)
+        next_pose = PoseStamped()
+        next_pose.header.stamp = now + rospy.Duration(0.1)
+        next_pose.pose.position.z = 0.02
+        next_pose.pose.orientation.w = 1.0
+        tele2.set_pose(next_pose)
+        self.assertEqual(tele2.height_estimate(next_pose.header.stamp).reset_count, 0)
+
+    def test_pilot_takeover_handoff_withholds_setpoints_and_sanitizes_nan(self):
+        self.sp.set_zhold_mode(float("nan"), 1.0, 2.0, 0.0)
+        self.publish()
+        payload = json.dumps(self.control.telemetry(), allow_nan=False)
+        self.assertIn('"px": null', payload)
+
+        self.pub.publish.reset_mock()
+        self.control.hold_for_handoff("auto_land")
+        self.control.handoff_result("pilot_takeover")
+        self.assertIsNone(self.publish())
+        self.assertEqual(self.control.latest["effective"]["mode"], "WITHHELD")
+
+
+class LandingSafetyTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.
+        self.tele = Telemetry()
+        for module in (phases, devices):
+            change = patch.object(module, "time", SimpleNamespace(monotonic=lambda: self.now, sleep=self.advance))
+            change.start()
+            self.addCleanup(change.stop)
+        change = patch.multiple(F, tele=self.tele, height=None, takeover=[None], in_air=[False],
+                                voluntary_land=[False], landing_handoff=[None])
+        change.start()
+        self.addCleanup(change.stop)
+
+    def advance(self, dt):
+        self.now += dt
+
+    def publish_state(self, mode="OFFBOARD", armed=True, landed=ExtendedState.LANDED_STATE_IN_AIR):
+        state = State()
+        state.mode, state.armed = mode, armed
+        self.tele.set_state(state)
+        ext = ExtendedState()
+        ext.landed_state = landed
+        self.tele.set_extended_state(ext)
+
+    def test_early_liftoff_and_stale_ground_cannot_trigger_force_disarm(self):
+        self.publish_state()
+        self.assertFalse(phases.on_ground())
+        self.assertEqual(phases.cleanup_decision(False, None, True, False, "OFFBOARD"), "auto_land")
+        self.publish_state(landed=ExtendedState.LANDED_STATE_ON_GROUND)
+        self.assertTrue(phases.on_ground())
+        self.assertEqual(phases.cleanup_decision(False, None, True, True, "OFFBOARD"), "ground_disarm")
+        self.advance(3.1)
+        self.assertFalse(phases.on_ground())
+        self.assertEqual(phases.cleanup_decision(False, None, True, True, "AUTO.LAND"), "leave")
+        self.assertEqual(phases.cleanup_decision(False, "POSCTL", True, True, "POSCTL"), "leave")
+
+    def test_mode_sent_without_current_mode_confirmation_is_unconfirmed(self):
+        self.publish_state()
+        service = Mock(return_value=SimpleNamespace(mode_sent=True))
+        with patch.object(phases.threading, "Thread", side_effect=lambda target, **_: SimpleNamespace(start=target)):
+            self.assertFalse(phases.confirm_auto_land(service))
+            self.assertFalse(phases.confirm_auto_land(service))
+        service.assert_called_once_with(custom_mode="AUTO.LAND")
+        self.assertEqual(F.landing_handoff[0], "unconfirmed")
+
+    def test_land_request_interrupts_managed_local_descent(self):
+        C.derive()
+        control = Mock(config=HeightConfig(agl_mode="启用", agl_max_enable="启用"))
+        setpoint, land = Mock(), Event()
+
+        def sleep():
+            self.advance(.05)
+            land.set()
+
+        with patch.multiple(F, height=control, setpoint=setpoint, land_flag=land,
+                            land_reason=["VIO stale"], phase_ref=["gate"], envelope_dyn=[None]), \
+                patch.object(self.tele, "z_filtered", return_value=1.), \
+                patch.object(C, "DESCEND_TIMEOUT", .5), \
+                patch.object(rospy.Time, "now", side_effect=lambda: rospy.Time(self.now)), \
+                patch.object(rospy, "Rate", return_value=SimpleNamespace(sleep=sleep)), \
+                patch.object(phases, "_safety_keys", return_value=nullcontext()):
+            phases.phase_descend(1., 0., 0., 0.)
+
+        setpoint.set_zhold_mode.assert_called_once()
+        control.hold_for_handoff.assert_called_once_with("VIO stale")
+
+    def test_emergency_key_remains_available_during_mode_confirmation(self):
+        self.publish_state()
+        C.derive()
+        keys = Mock()
+        keys.poll.side_effect = [(None, set(), False, None), (None, {"x"}, False, None)]
+        service = Mock(return_value=SimpleNamespace(mode_sent=True))
+        with patch.multiple(F, abort_flag=Event(), abort_reason=[None]), \
+                patch.object(phases, "_safety_keys", return_value=nullcontext(keys)), \
+                patch.object(phases.threading, "Thread", side_effect=lambda target, **_: SimpleNamespace(start=target)):
+            self.assertFalse(phases.phase_auto_land(service))
+            self.assertEqual(F.abort_reason[0], "auto_land X 键")
+        self.assertLess(self.now - 10., .3)
+        service.assert_called_once_with(custom_mode="AUTO.LAND")
+
+    def test_landing_mode_confirmation_alone_does_not_complete_flight(self):
+        self.publish_state()
+        C.derive()
+        def set_mode(custom_mode):
+            self.advance(.1)
+            self.publish_state(mode=custom_mode)
+            return SimpleNamespace(mode_sent=True)
+        with patch.object(phases.threading, "Thread", side_effect=lambda target, **_: SimpleNamespace(start=target)):
+            self.assertFalse(phases.phase_auto_land(set_mode))
+        self.assertEqual(F.landing_handoff[0], "confirmed")
+
+
+class WebProfileTest(unittest.TestCase):
+    def test_preview_and_save_share_constraints_and_can_reload(self):
+        declared = {k["key"]: k for k in schema_json()["knobs"]}
+        self.assertEqual(declared["agl_min_enable"]["default"], "关闭")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PYTHONUTF8": "1"}):
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate")
+            base = {"mode": "影子", "d_back": 4.0, "agl_mode": "启用", "agl_max_enable": "启用"}
+            bad = dict(base, agl_min_enable="启用", agl_min_m=2.45)
+            preview = launcher.dry_run(args, bad, [])
+            self.assertFalse(preview["ok"], preview)
+            self.assertTrue(any("制动" in e for e in preview["errors"]), preview)
+            self.assertEqual(launcher.save_site(args, {"name": "height", "knobs": bad})[0], 422)
+
+            slow_takeoff = dict(base, agl_takeoff="激光辅助", agl_vz_max=0.15)
+            preview_slow = launcher.dry_run(args, slow_takeoff, [])
+            self.assertFalse(preview_slow["ok"], preview_slow)
+            self.assertTrue(any("起飞超时" in e for e in preview_slow["errors"]), preview_slow)
+
+            good = launcher.dry_run(args, base, [])
+            self.assertTrue(good["ok"], good)
+            self.assertEqual(good["derived"]["height_protection"]["agl_min_enable"], "关闭")
+            code, body = launcher.save_site(args, {"name": "height", "knobs": base})
+            self.assertEqual(code, 200, body)
+            knobs, _, _, errors = load_site("height", tmp)
+            self.assertFalse(errors)
+            self.assertEqual(knobs, base)
+
+            legacy = launcher.dry_run(args, {"mode": "停靠"}, [])
+            self.assertTrue(legacy["ok"], legacy)
+            self.assertNotIn("height_protection", legacy["derived"])
+
+
+if __name__ == "__main__":
+    unittest.main()

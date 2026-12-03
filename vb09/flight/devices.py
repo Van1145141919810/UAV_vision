@@ -11,6 +11,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
 import math
 import sys
 import threading
+import time
 
 import rospy
 from mavros_msgs.msg import PositionTarget
@@ -18,6 +19,7 @@ from mavros_msgs.msg import PositionTarget
 from vb09.common import geom
 from vb09.flight import config as C
 from vb09.flight.ctx import F
+from vb09.flight.height_policy import Estimate
 
 
 # =============================================================================
@@ -29,6 +31,8 @@ class Telemetry:
 
     def __init__(self):
         self.state = None
+        self._state_received = None
+        self._connected_since = None
         self.pose = None
         self.pose_time = None
         self.pose_stamp_prev = None
@@ -42,7 +46,9 @@ class Telemetry:
         self.vins_odom = None
         self.vins_odom_time = None
         self.estimator_status = None
+        self.estimator_time = None
         self.extended_state = None
+        self._extended_state_received = None
 
         self._z_filt = None
         self._yaw = 0.0
@@ -53,10 +59,18 @@ class Telemetry:
         self._jump_max = 0.0
         self.last_jump = 0.0          # 兼容字段: 最近一帧的瞬时值
         self.stamp_backward_count = 0
+        self.height_reset_count = 0
 
     def set_state(self, m):
         with self._lock:
+            now = time.monotonic()
+            if m.connected and self._connected_since is None:
+                self._connected_since = now
+            elif not m.connected:
+                self._connected_since = None
+                self._extended_state_received = None
             self.state = m
+            self._state_received = now
 
     def set_pose(self, m):
         with self._lock:
@@ -67,6 +81,7 @@ class Telemetry:
 
             if prev_stamp is not None and m.header.stamp < prev_stamp:
                 self.stamp_backward_count += 1
+                self.height_reset_count += 1
             self.pose_stamp_prev = m.header.stamp
 
             z = m.pose.position.z
@@ -83,6 +98,14 @@ class Telemetry:
                 dy = m.pose.position.y - prev.pose.position.y
                 dz = z - prev.pose.position.z
                 j = math.sqrt(dx * dx + dy * dy + dz * dz)
+                dt = (m.header.stamp - prev_stamp).to_sec()
+                vel = self.velocity
+                if (0 <= dt <= 0.4 and vel is not None
+                        and abs((m.header.stamp - vel.header.stamp).to_sec()) <= 0.35):
+                    v = vel.twist.linear
+                    if (abs(dz - v.z * dt) > 0.18 + 0.5 * dt or
+                            math.hypot(dx - v.x * dt, dy - v.y * dt) > 0.35 + dt):
+                        self.height_reset_count += 1
             else:
                 j = 0.0
             self.last_jump = j
@@ -121,10 +144,50 @@ class Telemetry:
     def set_estimator_status(self, m):
         with self._lock:
             self.estimator_status = m
+            self.estimator_time = rospy.Time.now()
+
+    def height_estimate(self, now):
+        """汇合 MAVROS 估计状态、局部位姿与 ENU 速度。"""
+        with self._lock:
+            pose, vel, status = self.pose, self.velocity, self.estimator_status
+            p = pose.pose.position if pose is not None else None
+            v = vel.twist.linear if vel is not None else None
+            position = (p.x, p.y, p.z) if p is not None else (0.0,) * 3
+            velocity = (v.x, v.y, v.z) if v is not None else (0.0,) * 3
+            q = pose.pose.orientation if pose is not None else None
+            tilt = tilt_deg_from_quat(q) if q is not None else 180.0
+            fresh = (self.pose_time, self.velocity_time, self.estimator_time,
+                     pose.header.stamp if pose is not None else None,
+                     vel.header.stamp if vel is not None else None)
+            valid = (
+                all(t is not None and t.to_sec() > 0 and -0.05 <= (now - t).to_sec() <= max_age
+                    for t, max_age in zip(fresh, (0.35, 0.35, 2.0, 0.35, 0.35)))
+                and bool(status and status.attitude_status_flag and status.velocity_horiz_status_flag
+                         and status.velocity_vert_status_flag and status.pos_vert_abs_status_flag
+                         and (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag)
+                         and not status.const_pos_mode_status_flag)
+                and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
+            )
+            return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count)
 
     def set_extended_state(self, m):
         with self._lock:
             self.extended_state = m
+            self._extended_state_received = time.monotonic()
+
+    def fcu_status(self, *, after=None):
+        """返回当前链接上的新鲜模式与着陆状态，过期或未收到时返回未知。"""
+        with self._lock:
+            now = time.monotonic()
+            if (self._connected_since is None or now - self._state_received > 3.0
+                    or (after is not None and (self._state_received <= after
+                                               or self._connected_since > after))):
+                return None, None
+            t = self._extended_state_received
+            landed = (self.extended_state.landed_state if t is not None
+                      and t >= self._connected_since and now - t <= 3.0
+                      and (after is None or t > after) else None)
+            return self.state, landed
 
     def z_filtered(self):
         with self._lock:
@@ -196,6 +259,7 @@ class SetpointState:
     MODE_VELOCITY = 0
     MODE_ZHOLD = 1
     MODE_TRAJ = 2
+    MODE_NAMES = {MODE_VELOCITY: "VEL", MODE_ZHOLD: "ZHOLD", MODE_TRAJ: "TRAJ"}
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -222,8 +286,7 @@ class SetpointState:
 
     def mode_name(self):
         with self._lock:
-            return {self.MODE_VELOCITY: "VEL", self.MODE_ZHOLD: "ZHOLD",
-                    self.MODE_TRAJ: "TRAJ"}.get(self.mode, "?")
+            return self.MODE_NAMES.get(self.mode, "?")
 
     def snapshot(self):
         """(mode, p, v, a, yaw) —— 日志/遥测用。MODE_TRAJ 时是最近一次发布时采的样。"""
@@ -254,7 +317,7 @@ class SetpointState:
         with self._lock:
             return self.pz if self.mode in (self.MODE_ZHOLD, self.MODE_TRAJ) else None
 
-    def build_msg(self):
+    def build_msg(self, with_mode=False):
         with self._lock:
             msg = PositionTarget()
             msg.header.stamp = rospy.Time.now()
@@ -303,7 +366,20 @@ class SetpointState:
                 msg.velocity.x = self.vx
                 msg.velocity.y = self.vy
                 msg.yaw = self.yaw
-            return msg
+            return (msg, self.MODE_NAMES.get(self.mode, "?")) if with_mode else msg
+
+
+def height_velocity_msg(requested, anchor, vz):
+    """固定 XY 和 yaw，仅用 ENU Z 速度。PX4 接收前由 MAVROS 转 NED。"""
+    msg = PositionTarget()
+    msg.header = requested.header
+    msg.coordinate_frame = requested.coordinate_frame
+    msg.type_mask = (PositionTarget.IGNORE_PZ | PositionTarget.IGNORE_VX | PositionTarget.IGNORE_VY |
+                     PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ |
+                     PositionTarget.IGNORE_YAW_RATE)
+    msg.position.x, msg.position.y, msg.yaw = anchor
+    msg.velocity.z = vz
+    return msg
 
 
 # =============================================================================

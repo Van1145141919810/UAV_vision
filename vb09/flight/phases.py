@@ -13,11 +13,13 @@ import threading
 import time
 
 import rospy
+from mavros_msgs.msg import ExtendedState
 from vb09.flight import config as C
 
 from vb09.flight.ctx import F
 from vb09.flight.ctx import _MAV_RESULT, check_abort, fcu_texts_since, request_abort, request_land, set_phase
 from vb09.flight.devices import KeyReader, _flush_stdin
+from vb09.flight.height_control import HeightFault
 from vb09.flight.log import timing_queue, timing_queue_lock
 from vb09.flight.terminal_output import log_progress
 
@@ -108,12 +110,18 @@ def force_disarm_with_timeout(cmd_long, overall_timeout=2.0):
 # ================================   Phases   =================================
 # =============================================================================
 def phase_takeoff():
-    """ZHOLD 位置模式爬升。xy 目标锁在 origin。"""
+    """锁住起飞点 XY，主动高度模式由发布器统一限速。"""
+    managed = F.height is not None and F.height.config.active
+    laser = managed and F.height.config.laser_takeoff
+    if managed:
+        F.height.prepare_stage((F.INITIAL_X, F.INITIAL_Y, F.INITIAL_YAW))
     set_phase("takeoff")
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
-    rospy.loginfo(f"[takeoff] ZHOLD xy=origin z={target_z:.2f} "
+    mode = "激光辅助" if laser else ("局部 Z 限速" if managed else "ZHOLD")
+    rospy.loginfo(f"[takeoff] {mode} xy=origin z={target_z:.2f} "
                   f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={C.TAKEOFF_TIMEOUT}s")
-    F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
+    if not managed:
+        F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
 
     reach_frames_target = max(1, int(round(C.TAKEOFF_REACH_S * C.PHASE_LOOP_HZ)))
     t_end = rospy.Time.now() + rospy.Duration(C.TAKEOFF_TIMEOUT)
@@ -128,6 +136,8 @@ def phase_takeoff():
             if F.land_flag.is_set():
                 rospy.logwarn("[takeoff] LAND 请求 — 停止爬升")
                 return target_z
+            if F.takeover[0] is not None:
+                return target_z
             zf = F.tele.z_filtered()
             if zf is not None:
                 dz = zf - F.INITIAL_Z
@@ -135,7 +145,7 @@ def phase_takeoff():
                     F.in_air[0] = True
                     rospy.logwarn(f"[takeoff] LIFTOFF DETECTED at dz={dz:.2f}")
 
-                if abs(zf - target_z) < C.TAKEOFF_REACH_TOL:
+                if not managed and abs(zf - target_z) < C.TAKEOFF_REACH_TOL:
                     reach_count += 1
                     if reach_count >= reach_frames_target:
                         rospy.loginfo(f"[takeoff] REACHED z={zf:.2f} "
@@ -148,7 +158,12 @@ def phase_takeoff():
                     px, py = F.tele.xy()
                     v = F.tele.velocity.twist.linear if F.tele.velocity else None
                     dx, dy = px - F.INITIAL_X, py - F.INITIAL_Y
-                    if v:
+                    if managed:
+                        obs = F.height.observe()
+                        agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
+                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
+                                     + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))
+                    elif v:
                         log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
                                      f"v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f}) "
                                      f"err_z={target_z-zf:+.2f} "
@@ -157,8 +172,19 @@ def phase_takeoff():
                         log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
                                      f"reach_cnt={reach_count}")
                     t_log = rospy.Time.now()
+            if managed:
+                decision = F.height.decision()
+                if decision.state == "takeoff_reached":
+                    z = F.height.takeoff_z()
+                    x, y = F.tele.xy()
+                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW)
+                    F.in_air[0] = True
+                    rospy.loginfo(f"[takeoff] {mode}起飞到位 z={z:.2f}")
+                    return z
             rate.sleep()
 
+    if managed:
+        raise HeightFault("protected_takeoff_timeout")
     zf = F.tele.z_filtered()
     dz_final = (zf - F.INITIAL_Z) if zf is not None else 0.0
     if F.in_air[0]:
@@ -178,7 +204,13 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
     px, py = F.tele.xy()
     horiz_now = math.hypot(px - F.INITIAL_X, py - F.INITIAL_Y)
     horiz_lim = max(C.PHASE_ENVELOPE["descend"][0], horiz_now + C.ENVELOPE_MARGIN)
+    managed = F.height is not None and F.height.config.active
+    laser = managed and F.height.config.laser_landing
+    if laser:
+        F.height.prepare_stage((hold_x, hold_y, yaw_hold))
     set_phase("descend", horiz=horiz_lim)
+    if laser:
+        return laser_descend()
 
     z_target_final = F.INITIAL_Z + C.DESCEND_Z_TARGET_DZ
     rospy.loginfo(f"[descend] ZHOLD ramp z: {z_from:.2f} → {z_target_final:.2f} "
@@ -207,6 +239,12 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
             if F.takeover[0] is not None:
                 rospy.logwarn("[descend] 控制权被接管 — 停止下降, 不再切 AUTO.LAND")
                 return
+            if F.height is not None:
+                F.height.decision()
+            if managed and F.land_flag.is_set():
+                F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
+                rospy.logwarn("[descend] LAND 请求，转入飞控降落")
+                return
             now = rospy.Time.now()
             dt = min((now - last).to_sec(), 0.1)
             last = now
@@ -230,6 +268,96 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
     rospy.logwarn("[descend] TIMEOUT — 强行进入 auto_land")
 
 
+def laser_descend():
+    rospy.loginfo(f"[descend] 激光辅助下降 (交接净空 {F.height.config.agl_land_handoff_m:.2f}m, "
+                  f"限速 {F.height.config.agl_vz_max:.2f}m/s, timeout={C.DESCEND_TIMEOUT:.0f}s)")
+    end = time.monotonic() + C.DESCEND_TIMEOUT
+    t_log = time.monotonic()
+    rate = rospy.Rate(C.PHASE_LOOP_HZ)
+    with _safety_keys("laser_descend") as keys:
+        while time.monotonic() < end:
+            keys, _ = _poll_safety_keys(keys, "laser_descend", allow_land=True)
+            check_abort()
+            if F.takeover[0] is not None:
+                return
+            decision = F.height.decision()
+            if F.land_flag.is_set() or decision.state == "land_handoff":
+                F.height.hold_for_handoff(F.land_reason[0] or "near_ground")
+                rospy.loginfo(f"[descend] 激光降落交接 ({F.land_reason[0] or decision.reason})")
+                return
+            if time.monotonic() - t_log >= 0.3:
+                obs = F.height.observe()
+                agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
+                zf = F.tele.z_filtered()
+                dz = (zf - F.INITIAL_Z) if zf is not None else float("nan")
+                rospy.loginfo(f"    [laser_descend] agl={agl} real_dz={dz:+.2f} state={decision.state}")
+                t_log = time.monotonic()
+            rate.sleep()
+    raise HeightFault("laser_landing_timeout")
+
+
+def confirm_auto_land(set_mode, *, poll_keys=None):
+    """单次请求 AUTO.LAND，等待当前连接上的飞控状态确认。"""
+    if F.landing_handoff[0] is not None:
+        return F.landing_handoff[0] == "confirmed"
+
+    def finish(result):
+        F.landing_handoff[0] = result
+        if F.height is not None and F.height.config.active:
+            F.height.handoff_result(result)
+        if result == "unconfirmed":
+            rospy.logerr("[auto_land] PX4 接管未确认")
+        return result == "confirmed"
+
+    if F.height is not None and F.height.config.active:
+        F.height.hold_for_handoff("auto_land")
+    if poll_keys is not None:
+        poll_keys()
+    if F.abort_flag.is_set():
+        return finish("unconfirmed")
+    if F.takeover[0] is not None:
+        return finish("pilot_takeover")
+    state, _ = F.tele.fcu_status()
+    if state is not None and state.mode == "AUTO.LAND":
+        return finish("confirmed")
+    if state is None or state.mode != "OFFBOARD":
+        return finish("unconfirmed")
+
+    F.voluntary_land[0] = True
+    F.landing_handoff[0] = "requested"
+    sent_at = [None]
+
+    def send():
+        try:
+            current, _ = F.tele.fcu_status()
+            if (F.takeover[0] is None and not F.abort_flag.is_set() and current is not None
+                    and current.mode == "OFFBOARD"):
+                sent_at[0] = time.monotonic()
+                result = set_mode(custom_mode="AUTO.LAND")
+                if not result.mode_sent:
+                    rospy.logwarn("[auto_land] 模式请求未发送")
+        except Exception as e:
+            rospy.logerr(f"[auto_land] SetMode: {e}")
+
+    threading.Thread(target=send, daemon=True).start()
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not F.abort_flag.is_set() and not rospy.is_shutdown():
+        if poll_keys is not None:
+            poll_keys()
+            if F.abort_flag.is_set():
+                break
+        if F.takeover[0] is not None:
+            return finish("pilot_takeover")
+        if sent_at[0] is not None:
+            state, _ = F.tele.fcu_status(after=sent_at[0])
+            if state is not None and state.mode == "AUTO.LAND":
+                return finish("confirmed")
+            if state is not None and state.mode != "OFFBOARD":
+                return finish("pilot_takeover")
+        time.sleep(0.05)
+    return finish("unconfirmed")
+
+
 def auto_land_timeout():
     """
     AUTO.LAND 等待时间, 按当前高度放大 (下限 AUTO_LAND_TIMEOUT)。
@@ -251,34 +379,36 @@ def phase_auto_land(set_mode):
         rospy.logwarn(f"[auto_land] 控制权在 {F.takeover[0]} — 不切 AUTO.LAND")
         return False
 
-    F.voluntary_land[0] = True  # 必须先设 flag 再切 mode
-    rospy.loginfo("[auto_land] 切 AUTO.LAND")
-    try:
-        r = set_mode(custom_mode="AUTO.LAND")
-        if not r.mode_sent:
-            rospy.logwarn("[auto_land] SetMode not sent")
-            return False
-    except Exception as e:
-        rospy.logerr(f"[auto_land] exception: {e}")
-        return False
+    state, landed = F.tele.fcu_status()
+    if state is not None and not state.armed and landed == ExtendedState.LANDED_STATE_ON_GROUND:
+        return True
 
-    tmo = auto_land_timeout()
-    rospy.loginfo(f"[auto_land] 等待 PX4 落地上锁 (最长 {tmo:.0f}s)")
-    t_end = rospy.Time.now() + rospy.Duration(tmo)
     with _safety_keys("auto_land") as keys:
-        while rospy.Time.now() < t_end:
+        def poll_keys():
+            nonlocal keys
             keys, _ = _poll_safety_keys(keys, "auto_land", allow_land=False)
+
+        rospy.loginfo("[auto_land] 切 AUTO.LAND")
+        landing_start = time.monotonic()
+        if not confirm_auto_land(set_mode, poll_keys=poll_keys):
+            return False
+        tmo = auto_land_timeout()
+        rospy.loginfo(f"[auto_land] 等待 PX4 落地上锁 (最长 {tmo:.0f}s)")
+        t_end = time.monotonic() + tmo
+        while time.monotonic() < t_end and not rospy.is_shutdown():
+            poll_keys()
             if F.abort_flag.is_set():
                 return False
             if F.takeover[0] is not None:
                 # AUTO.LAND 之后飞手又切走了 (safety_monitor 现在也看这种情况)
                 rospy.logwarn(f"[auto_land] 降落中控制权被接管 ({F.takeover[0]}) — 停手")
                 return False
-            if F.tele.state and not F.tele.state.armed:
+            state, landed = F.tele.fcu_status(after=landing_start)
+            if state is not None and not state.armed and landed == ExtendedState.LANDED_STATE_ON_GROUND:
                 rospy.loginfo("[auto_land] PX4 已在着陆时 disarm")
                 F.in_air[0] = False
                 return True
-            rospy.sleep(0.05)
+            time.sleep(0.05)
     rospy.logwarn("[auto_land] TIMEOUT — PX4 未在窗口内 disarm "
                   "(不会因此停桨: cleanup 看到仍是 AUTO.LAND 会让 PX4 自己降完)")
     return False
@@ -344,21 +474,9 @@ def phase_handover():
 
 
 def on_ground():
-    """
-    cleanup 用的"飞机是不是已经在地上"。
-    优先信 PX4 的 landed_state; 读不到时才退回看 VIO 高度
-    (只看 VIO 高度不可靠: 它在空中也可能往下漂 —— z_drop_events.log 就是为这个记的)。
-    """
-    if not F.in_air[0]:
-        return True                       # 从没检测到离地
-    _, ext = F.tele.snap_ekf()
-    ls = getattr(ext, "landed_state", 0) if ext is not None else 0
-    if ls == 1:                           # LANDED_STATE_ON_GROUND
-        return True
-    if ls in (2, 3, 4):                   # IN_AIR / TAKEOFF / LANDING
-        return False
-    zf = F.tele.z_filtered()
-    return zf is not None and (zf - F.INITIAL_Z) < C.TAKEOFF_LIFTOFF_DZ
+    """尚未检测到离地和局部 Z 偏低都不能作为触地证据。"""
+    _, landed = F.tele.fcu_status()
+    return landed == ExtendedState.LANDED_STATE_ON_GROUND
 
 
 def cleanup_decision(fatal, takeover_mode, armed, grounded, mode):
@@ -367,7 +485,8 @@ def cleanup_decision(fatal, takeover_mode, armed, grounded, mode):
 
     返回:
       "none"      已上锁, 什么都不用做
-      "disarm"    force_disarm (停桨)
+      "disarm"    FATAL 路径的紧急停桨
+      "ground_disarm"  已确认在地，经飞控普通上锁
       "leave"     什么都不做, 让当前控制方(飞手 / PX4 的 AUTO.LAND)继续
       "auto_land" 请求 AUTO.LAND, 不停桨
 
@@ -378,13 +497,36 @@ def cleanup_decision(fatal, takeover_mode, armed, grounded, mode):
         return "none"
     if fatal:
         return "disarm"
-    if grounded:
-        return "disarm"                   # 地上: 停桨无害, 也是必须的
     if takeover_mode is not None:
         return "leave"                    # 飞手/PX4 在控制, 不碰
     if mode == "AUTO.LAND":
         return "leave"                    # PX4 正在自己降, 让它降完
+    if grounded:
+        return "ground_disarm"
     return "auto_land"
+
+
+def disarm_on_ground(arm_srv):
+    """常规收尾仍由 PX4 判断是否允许上锁。"""
+    def send():
+        state, landed = F.tele.fcu_status()
+        if (F.takeover[0] is not None or state is None or state.mode != "OFFBOARD"
+                or not state.armed or landed != ExtendedState.LANDED_STATE_ON_GROUND):
+            return
+        try:
+            arm_srv(False)
+        except Exception as e:
+            rospy.logerr(f"cleanup: 地面上锁请求失败: {e}")
+
+    start = time.monotonic()
+    threading.Thread(target=send, daemon=True).start()
+    end = start + 2.0
+    while time.monotonic() < end and F.takeover[0] is None:
+        state, landed = F.tele.fcu_status(after=start)
+        if state is not None and not state.armed and landed == ExtendedState.LANDED_STATE_ON_GROUND:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def restore_ground_mode(set_mode, grounded):
