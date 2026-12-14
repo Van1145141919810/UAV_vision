@@ -127,23 +127,31 @@ def main():
     if patrol is not None:
         telem_put("patrol", {"state": "preflight"})
     F.phase_ref[0] = "preflight"          # 网页显示用 (safety_monitor 此时还没起)
-    if not preflight(param_get, set_mode, param_pull):
+    if F.height is not None:
+        F.height_log = open(os.path.join(F.log_dir, "height_control.jsonl"), "w", encoding="utf-8")
+    try:
+        preflight_ok = preflight(param_get, set_mode, param_pull)
+    finally:
+        drain_height_log()
+    if not preflight_ok:
+        if F.height_log is not None:
+            F.height_log.close()
+            F.height_log = None
         F.phase_ref[0] = "preflight_failed"
         if patrol is not None:
             telem_put("patrol", {"state": "preflight_failed"})
-        rospy.sleep(0.5)                # 让网页来得及看到"preflight 失败"
+        rospy.logerr(f"起飞前检查未通过，飞机未解锁。日志目录：{F.log_dir}")
+        rospy.sleep(0.5)                # 让网页来得及看到预检失败
         return 1
 
     publish_config(config_pub)          # 原点已确定, 再发一次
-    if F.height is not None:
-        F.height_log = open(os.path.join(F.log_dir, "height_control.jsonl"), "w", encoding="utf-8")
     print_config_summary()
 
     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
 
     rospy.loginfo("=" * 64)
-    rospy.loginfo(f"Preflight OK. Log dir: {F.log_dir}")
-    rospy.loginfo("2s 后开始。Ctrl+C 中止。")
+    rospy.loginfo(f"起飞前检查通过。日志目录：{F.log_dir}")
+    rospy.loginfo("2 秒后开始。按 Ctrl+C 可中止。")
     rospy.loginfo("=" * 64)
     rospy.sleep(2.0)
 
@@ -175,7 +183,7 @@ def main():
         r = set_mode(custom_mode="OFFBOARD")
         if not r.mode_sent:
             raise RuntimeError("SetMode OFFBOARD not sent")
-        t_end = rospy.Time.now() + rospy.Duration(C.OFFBOARD_TIMEOUT)
+        t_end = rospy.Time.now() + rospy.Duration(max(C.OFFBOARD_TIMEOUT, 3.0))
         while rospy.Time.now() < t_end:
             check_abort()
             if F.tele.state and F.tele.state.mode == "OFFBOARD":
@@ -190,9 +198,24 @@ def main():
         set_phase("arm")
         if patrol is not None:
             def verify_patrol_arm():
-                est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
-                if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
-                    raise RuntimeError("巡逻解锁前定位失效或局部坐标重置")
+                now = rospy.Time.now()
+                est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+                if est is None:
+                    issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
+                    detail = "；".join(issues) if issues else "位姿/速度或 EKF 状态无效"
+                    raise RuntimeError(f"巡逻解锁前定位不可用（{detail}）")
+                if est.reset_count != F.site_report["patrol_reset_count"]:
+                    rospy.logwarn(
+                        f"[arm] 地面未解锁期间检测到局部坐标重置 "
+                        f"({F.site_report['patrol_reset_count']} -> {est.reset_count})，"
+                        f"已重新锚定起飞原点 ({est.position[0]:+.3f}, {est.position[1]:+.3f}, {est.position[2]:+.3f})"
+                    )
+                    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
+                    F.INITIAL_YAW = est.yaw
+                    F.site_report["patrol_reset_count"] = est.reset_count
+                    if F.height is not None:
+                        F.height.policy.reset_count = est.reset_count
+                    F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z, F.INITIAL_YAW, 0.0, 0.0)
 
             arm_with_confirm(arm_srv, verify=verify_patrol_arm)
         else:
@@ -217,7 +240,7 @@ def main():
                 if F.height is not None and F.height.config.active:
                     F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
                     landing_complete = phase_auto_land(set_mode)
-                elif patrol is not None:
+                elif patrol is not None and not (F.site_report or {}).get("patrol_handed_off"):
                     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                     landing_complete = phase_auto_land(set_mode)
                 else:
@@ -237,10 +260,16 @@ def main():
 
     except HeightFault as e:
         if F.height is not None:
+            F.height.enrich_fault(e)
             F.height.fault(str(e))
             F.height.hold_for_handoff(str(e))
         F.exc_reason[0] = str(e)
-        rospy.logerr(f"[height] 锁存保护故障，交还 PX4: {e}")
+        rospy.logerr(f"[高度保护] {e.terminal_message()}。已停止当前阶段，开始处理 PX4 接管。")
+        for line in e.format_report(
+            action="已停止当前阶段并保持悬停，开始请求 PX4 AUTO.LAND 接管",
+            log_dir=F.log_dir,
+        ).splitlines():
+            rospy.logerr(line)
 
     except Exception as e:
         rospy.logerr(f"[EXCEPTION] {e}")
