@@ -140,9 +140,9 @@ test("hint shows patrol review default track and paused/cancelled mission states
   const {$, run} = view();
   run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
   run("updateHint({phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review',waypoint_id:'P1',default_track_id:9,remaining_s:25}})");
-  assert.match($("#hint-t").textContent, /默认轨迹 9.*25 秒/);
+  assert.match($("#hint-t").textContent, /默认轨迹 9.*25 秒.*y 确认.*y <轨迹ID>.*n 继续巡逻.*回车/);
   run("updateHint({phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review',waypoint_id:'P1',recovering:true}})");
-  assert.match($("#hint-t").textContent, /P1.*yes 已作废.*重新确认/);
+  assert.match($("#hint-t").textContent, /P1.*确认已作废.*重新确认/);
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'paused',stage:'patrol',paused_waypoint:'P1'}})");
   assert.match($("#hint-t").textContent, /巡逻已暂停.*P1.*T = 恢复.*N = 结束巡逻/);
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'cancelled',stage:'patrol'}})");

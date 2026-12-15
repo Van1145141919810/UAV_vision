@@ -683,7 +683,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
     if patrol_step is not None:
         mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
         rospy.loginfo(f"[巡逻] T 开始/恢复巡逻，N 直接进入{mode_label}模式，C 取消暂停进度。"
-                      f"发现红点后输入 yes 结束巡逻并进入{mode_label}模式，或 no 继续巡逻。M 暂停回手动，L 原地降落。")
+                      f"等待红点确认时输入 y 进入{mode_label}模式，或 n 继续巡逻，均需回车。M 暂停回手动，L 原地降落。")
     else:
         rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或方向键 = 回手动段 | "
                   "G = 确认冲刺 | L = 降落 | X = 停桨")

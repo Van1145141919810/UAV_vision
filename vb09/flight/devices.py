@@ -463,6 +463,7 @@ class KeyReader:
     """
 
     MOVE_KEYS = ('w', 's', 'a', 'd', 'r', 'f', 'q', 'e', ' ')
+    REVIEW_LINE_MAX = 16
 
     def __init__(self):
         import termios
@@ -530,21 +531,28 @@ class KeyReader:
             flags.add(key)
             self._review_line = ""
         elif key in ("\r", "\n"):
-            line = " ".join(self._review_line.strip().split())
-            if line in ("yes", "no"):
-                flags.add(f"review_{line}")
-            elif line.startswith("yes "):
-                tail = line[4:].strip()
-                if tail.isdigit():
+            # 超长行不能把截断后的前缀（例如 y 加空格）当成有效确认。
+            line = ("输入过长" if len(self._review_line) > self.REVIEW_LINE_MAX
+                    else " ".join(self._review_line.split()))
+            if line:
+                # 同一轮读到多条非空回复时，集合会吞掉 y + yes 之类的重复确认。
+                if any(flag.startswith("review_") for flag in flags):
+                    flags.add("review_conflict")
+                word, _, tail = line.partition(" ")
+                if line in ("y", "yes"):
+                    flags.add("review_yes")
+                elif line in ("n", "no"):
+                    flags.add("review_no")
+                elif word in ("y", "yes") and tail.isdigit():
                     flags.add(f"review_yes:{int(tail)}")
                 else:
                     flags.add(f"review_invalid:{line}")
-            elif line:
-                flags.add(f"review_invalid:{line}")
             self._review_line = ""
+        elif len(self._review_line) > self.REVIEW_LINE_MAX:
+            return  # 已超长，丢弃至回车，仍响应上面的控制键
         elif key in ("\x7f", "\b"):
             self._review_line = self._review_line[:-1]
-        elif " " <= key <= "~" and len(self._review_line) < 16:
+        elif " " <= key <= "~":
             self._review_line += key
 
     def poll(self):

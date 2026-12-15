@@ -70,7 +70,7 @@ function renderPatrol(p) {
     p.candidate_ids?.length && `红点 ${p.candidate_ids.join("、")}${p.default_track_id != null ? `（默认 ${p.default_track_id}）` : ""}`,
     p.track_id != null && `锁定轨迹 ${p.track_id}`,
     nextMode && `后续模式 ${modeNames[nextMode] || nextMode}`,
-    p.remaining_s != null && `剩余 ${p.remaining_s} 秒（终端 yes / no 后回车）`,
+    p.remaining_s != null && `剩余 ${p.remaining_s} 秒（${p.recovering ? "等待新命中后重新确认" : "终端 y / n 后回车"}）`,
     sumTxt,
     p.reason].filter(Boolean).join(" · ");
 }

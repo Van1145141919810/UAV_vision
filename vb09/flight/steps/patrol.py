@@ -288,7 +288,7 @@ class PatrolObserve(Step):
             f[len("review_invalid:"):] for f in flags
             if isinstance(f, str) and f.startswith("review_invalid:")
         )
-        if (has_no and yes_flags) or len(yes_flags) > 1:
+        if "review_conflict" in flags or (has_no and yes_flags) or len(yes_flags) > 1:
             return "conflict", None, None
         if has_no:
             return "no", None, None
@@ -316,12 +316,12 @@ class PatrolObserve(Step):
         self._stats["review_count"] += 1
         if len(ordered) > 1:
             rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现多个红点 {ordered}（默认轨迹 {default_id}）。"
-                          f"请在 {math.ceil(budget)} 秒内输入 yes（结束巡逻并默认选 {default_id} 进入{mode_label}模式）、"
-                          f"yes <轨迹ID>，或 no 继续巡逻，然后按回车。")
+                          f"请在 {math.ceil(budget)} 秒内输入 y（默认选 {default_id} 进入{mode_label}模式）、"
+                          f"y <轨迹ID>，或 n 继续巡逻，然后按回车。")
         else:
             rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {ordered}。"
-                          f"请在 {math.ceil(budget)} 秒内输入 yes 结束巡逻并进入{mode_label}模式（轨迹 {default_id}），"
-                          f"或 no 继续巡逻，然后按回车。")
+                          f"请在 {math.ceil(budget)} 秒内输入 y 结束巡逻并进入{mode_label}模式（轨迹 {default_id}），"
+                          f"或 n 继续巡逻，然后按回车。")
         started = time.monotonic()
         end = started + budget
         recover_until = None
@@ -349,10 +349,10 @@ class PatrolObserve(Step):
                     return None
                 kind, explicit_id, detail = self._parse_review(ctx.flags)
                 if kind == "conflict":
-                    rospy.logwarn("[巡逻] 检测到冲突或重复确认输入，未执行任何授权；请重新单独输入 yes / yes <轨迹ID> / no 后回车。")
+                    rospy.logwarn("[巡逻] 输入冲突或重复，请重新单独输入 y / y <轨迹ID> / n 后回车。")
                     continue
                 if kind == "invalid":
-                    rospy.logwarn(f"[巡逻] 未识别输入 {detail!r}，请输入完整 yes、yes <轨迹ID> 或 no 后回车。")
+                    rospy.logwarn(f"[巡逻] 未识别输入 {detail!r}，请输入 y、y <轨迹ID> 或 n 后回车。")
                     continue
                 if kind == "no":
                     rejected.update(snapshot_tracks)
@@ -380,7 +380,7 @@ class PatrolObserve(Step):
                         failed_at = now
                         recover_until = min(end, wall + C.PATROL_REVIEW_RECOVERY_S)
                         dirty_telem = True
-                        rospy.logwarn(f"[巡逻] 轨迹 {chosen} 观测过期，本次 yes 作废，原位等新命中最多 "
+                        rospy.logwarn(f"[巡逻] 轨迹 {chosen} 观测过期，本次确认作废，原位等新命中最多 "
                                       f"{recover_until - wall:.1f}s。")
                         continue
                     if recover_until is not None or chosen not in fresh:
@@ -394,7 +394,7 @@ class PatrolObserve(Step):
                         self._stats["review_count"] += 1
                         dirty_telem = True
                         rospy.logwarn(f"[巡逻] 重新确认候选 {ordered}，剩余 {remaining}s。请重新输入 "
-                                      f"yes（默认 {default_id}）、yes <轨迹ID> 或 no。")
+                                      f"y（默认 {default_id}）、y <轨迹ID> 或 n 后回车。")
                         continue
                     ctx.gate_in.send_select({"mode": "track", "trk_id": int(chosen)}, why="巡逻终端确认")
                     self._stats["end_reason"] = "handoff"

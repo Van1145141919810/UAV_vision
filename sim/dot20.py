@@ -131,10 +131,10 @@ class Scene:
         if state == 'waiting' and not self.sent:
             key = 't'
         elif state == 'patrol_review' and seg == 'patrol_review':
-            key = 'no\n' if patrol['sector_index'] == 1 else 'yes\n'
+            key = 'n\n' if patrol['sector_index'] == 1 else 'y\n'
         elif seg == 'commit':
             key = 'g'
-        elif seg == 'manual' and 'yes\n' in self.sent:
+        elif seg == 'manual' and 'y\n' in self.sent:
             key = 'l'
         if key != self.last_state:
             self.last_state, self.since = key, time.monotonic()
@@ -163,7 +163,7 @@ class Scene:
             assert any('没有有效估计' in (((m.get('gate') or {}).get('track') or {}).get('why') or '')
                        for m in telem)
             assert self.hidden and 'locked' not in steps and 'commit' not in segs and 'dash' not in segs
-            assert self.sent == ['t', 'no\n', 'yes\n', 'l'] and veh.cross is None
+            assert self.sent == ['t', 'n\n', 'y\n', 'l'] and veh.cross is None
             return
         assert 'refine' in steps and 'locked' in steps and self.front, (segs, self.bound[-1])
         assert steps.index('approach') < steps.index('refine') < steps.index('locked')
@@ -178,12 +178,12 @@ class Scene:
               (along, offset, angle, yaw_err))
         assert angle < 5. and yaw_err < 5. and offset < .20
         if dash:
-            assert self.sent == ['t', 'no\n', 'yes\n', 'g']
+            assert self.sent == ['t', 'n\n', 'y\n', 'g']
             assert segs.index('commit') < segs.index('dash') < segs.index('brake')
             print('20cm 环面附近包围球最小余量 %.3fm' % self.min_margin)
             assert 0. < self.min_margin < .60
             assert veh.paper == 'torn' and math.hypot(*veh.cross[1:]) < .15 and veh.max_past > .6
         else:
-            assert self.sent == ['t', 'no\n', 'yes\n', 'l']
+            assert self.sent == ['t', 'n\n', 'y\n', 'l']
             assert 'hold' in segs and 'dash' not in segs and veh.cross is None
             assert abs(along - 3.) < .15

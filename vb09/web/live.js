@@ -186,8 +186,8 @@ function updateHint(t) {
       cls = "warn";
       const defTxt = pt.default_track_id != null ? `（默认轨迹 ${pt.default_track_id}）` : "";
       txt = pt.recovering
-        ? `巡逻 · 航点 ${pt.waypoint_id || "?"} 观测过期，本次 yes 已作废，等待新命中后重新确认`
-        : `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 yes 结束巡逻进入后续模式 / no 继续巡逻`;
+        ? `巡逻 · 航点 ${pt.waypoint_id || "?"} 观测过期，本次确认已作废，等待新命中后重新确认`
+        : `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 y 确认 / y <轨迹ID> 指定 / n 继续巡逻，均需回车`;
     } else if (seg === "manual" && ms.state === "paused" && ms.stage === "patrol") {
       cls = "warn";
       txt = `巡逻已暂停${ms.paused_waypoint ? `（航点 ${ms.paused_waypoint}）` : ""} · 手动接管 —— 飞行终端 T = 恢复原巡逻 · N = 结束巡逻进入后续模式 · C = 取消进度 · L = 原地降落`;
