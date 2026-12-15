@@ -475,6 +475,7 @@ class KeyReader:
         self._old = None
         self._review_line = None
         self._esc_state = 0
+        self._pending_controls = set()
 
     def __enter__(self):
         self._old = self._termios.tcgetattr(self.fd)
@@ -498,7 +499,14 @@ class KeyReader:
                 return
 
     def begin_review(self):
-        self.drain()
+        # 提示前积压的整行和半行都不能授权。安全键留到下一次任务轮询处理。
+        self._review_line = ""
+        self._esc_state = 0
+        while True:
+            _, flags, _, n = self.poll()
+            self._pending_controls = flags & {"x", "l", "m"}
+            if n <= 256:
+                break
         self._review_line = ""
         self._esc_state = 0
 
@@ -547,7 +555,7 @@ class KeyReader:
           eof:      stdin 已关闭 (SSH 断连)
         """
         move = None
-        flags = set()
+        flags, self._pending_controls = self._pending_controls, set()
         eof = False
         n = 0
         while self._select.select([self.fd], [], [], 0.0)[0]:

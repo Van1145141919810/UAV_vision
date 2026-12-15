@@ -59,7 +59,10 @@ def _lock_from(s, kind):
         f["sd_cm_xyz"] = [round(max(sg[0], sg[1]), 2)] * 3
     if s.get("n_sd") is not None:
         f["n_spread_deg"] = s.get("n_sd")
-    return Lock(f, kind=kind, trk_id=(s.get("sel") or {}).get("trk_id"))
+    sel = s.get("sel") or {}
+    lock = Lock(f, kind=kind, trk_id=sel.get("trk_id"))
+    lock.sel_seq = sel.get("seq")
+    return lock
 
 
 def _turn_toward(d_cur, d_goal, max_rad):
@@ -72,7 +75,7 @@ def _turn_toward(d_cur, d_goal, max_rad):
 
 
 def _track_info(ctx):
-    if ctx.track is None:
+    if getattr(ctx, "track", None) is None:
         ctx.track = {}
     return ctx.track
 
@@ -483,20 +486,63 @@ class PlanLocked(Step):
 
 
 class CommitTrack(Commit):
-    """同 Commit (等 G / Y、停稳), 按 G 时最新估计和锁定值横向差 > GATE_RELOCK_CM → 重锁、重规划、再等一次 G。"""
+    """起跑前只使用最新一条状态，核对实际命中时间、锁定身份、质量及计划。"""
+
+    @staticmethod
+    def _check(ctx):
+        L, P = ctx.locked, ctx.plan
+        if not L or not L.get("locked") or P is None or not P.ok or P.dir is None:
+            return None, "没有有效锁定或计划"
+        st, s = ctx.gate_in.current_observation()
+        if (not s or not st or st.get("ver_bad") or st.get("stage") in ("lost", "search")
+                or st.get("pose") != "ok" or st.get("published") is not True):
+            return None, "最新观测丢失、无效或乱序"
+        sel = s.get("sel") or {}
+        if (sel.get("state") != "bound" or type(sel.get("seq")) is not int
+                or sel["seq"] != getattr(L, "sel_seq", None)
+                or type(sel.get("trk_id")) is not int or sel["trk_id"] != L.trk_id
+                or st.get("trk_id") != L.trk_id):
+            return None, "选点序号或轨迹与锁定时不一致"
+        now = rospy.Time.now().to_sec()
+        age_ms = st.get("age_ms")
+        if (type(age_ms) not in (float, int) or not 0 <= age_ms <= C.GATE_STATUS_MAX_AGE * 1000
+                or not -0.05 <= now - s["recv"] <= C.GATE_STATUS_MAX_AGE
+                or not -0.05 <= now - s["t"] <= C.GATE_CAP_MAX_AGE
+                or not -0.05 <= now - s["t"] + age_ms / 1000 <= C.GATE_STATUS_MAX_AGE):
+            return None, "最新接收、拍摄或红点命中已过期"
+        # 停稳由 Commit.run 连续检查，不能用发现级的精度直接放行。
+        why = Refine._judge(s, still=True)
+        if why:
+            return None, "、".join(why)
+        if not all(math.isfinite(x) for x in (*s["aim"], *L["aim"], *s["sig"], *P.dir)):
+            return None, "目标或计划数据异常"
+        if s.get("n") is not None:
+            direction = geom.hunit(geom.vmul(s["n"], -1.0))
+            if direction is None or not gp.ang_deg(P.dir, direction) <= C.ENTRY_ANG_MAX + 1e-6:
+                return None, "当前法向与计划进入方向不符"
+        dv = gp.vsub(s["aim"], L["aim"])
+        if abs(gp.vdot(dv, P.dir)) > C.E_ALONG:
+            return None, "纵深变化超过计划误差预算"
+        if gp.vnorm(dv) > C.GATE_APPR_JUMP:
+            return None, "目标位置跳变过大"
+        return s, None
 
     def on_go(self, ctx):
-        s = _fresh(ctx, C.GATE_STATUS_MAX_AGE)
-        L = ctx.locked
-        P = ctx.plan
-        if s is None or L is None or P is None or P.dir is None:
-            return True
+        s, why = self._check(ctx)
+        _track_info(ctx).update(why=f"上次未放行：{why}" if why else None)
+        if why:
+            rospy.logwarn(f"[gate] 本次确认无效：{why}")
+            return False
+        L, P = ctx.locked, ctx.plan
         r_, u_, _ = gp.entry_axes(P.dir)
         dv = gp.vsub(s["aim"], L["aim"])
         lat = math.hypot(gp.vdot(dv, r_), gp.vdot(dv, u_)) * 100
         if lat <= C.GATE_RELOCK_CM:
             return True
-        rospy.logwarn(f"[gate] ★ 最新估计和锁定值横向差 {lat:.1f}cm > {C.GATE_RELOCK_CM:.0f} —— 按最新值重锁、重规划, 再按一次")
+        if not (C.GATE_CONFIRM_DASH or P.need_confirm):
+            rospy.logwarn(f"[gate] 自动确认时横向变化 {lat:.1f}cm，需要重新锁定，取消本次起跑")
+            return False
+        rospy.logwarn(f"[gate] ★ 最新估计和锁定值横向差 {lat:.1f}cm > {C.GATE_RELOCK_CM:.0f} —— 按最新值重锁、重规划，本次确认作废")
         f = _lock_from(s, C.TARGET_KIND)
         f["t_lock"] = rospy.Time.now().to_sec()
         f["locked"] = True

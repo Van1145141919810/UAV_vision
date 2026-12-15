@@ -649,6 +649,11 @@ class PatrolLiveTest(unittest.TestCase):
             os.write(writer_fd, b"yes\n")
             keys.begin_review()
             self.assertEqual(keys.poll()[:2], (None, set()))
+            # 短暂失联恢复后重新提示，不能使用期间积压的 yes 或吃掉安全键。
+            os.write(writer_fd, b"yes\nxlmye")
+            keys.begin_review()
+            os.write(writer_fd, b"s\n")
+            self.assertEqual(keys.poll()[:2], (None, {"x", "l", "m", "review_invalid:s"}))
             # ANSI 方向键转义序列不应污染后续 yes 输入
             os.write(writer_fd, b"\x1b[Ayes\n")
             self.assertEqual(keys.poll()[:2], (None, {"review_yes"}))

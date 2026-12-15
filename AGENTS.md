@@ -1,0 +1,24 @@
+# UAV_vision 项目索引
+
+本仓库用于 OWL2 / VB09 室外无人机竞赛。任务是搜索并穿过唯一一个内径 1.2 m 的圆环，**只允许识别中间直径随机为 11–20 cm 的红点**。调试阶段允许人工确认，正式比赛不允许。比赛相关工作默认沿 `reddot` 链路排查，保留独立的 `ring` 模式。当前实机已飞过固定航线巡逻，巡逻移交后的抵近和穿环仍待实飞验证。
+
+## 从这里开始
+
+| 需要了解 | 阅读入口 |
+| --- | --- |
+| 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 当前 20 cm 红点搜索、人工取消、斜视抵近、穿环和失联回归 | [回归说明](docs/validation/2026-12-15-dot20.md) · [测试入口](tools/reddot_mission_test.py) |
+| 网页定高切换、短草地滤波、穿环交接与异常处理 | [激光辅助定高设计（待实施）](docs/LASER_HEIGHT_DESIGN.md) · [离线算例](docs/validation/height_fusion_examples.py) |
+| 四航点耗时、连续旋转估算、运动模糊测试、照片检测与闭环仿真 | [2026-12-15 验证记录](docs/validation/2026-12-15.md) |
+| 起飞到穿环的测试覆盖、红点侧视、1–10 m 模拟检出率与边界 | [侧视和覆盖评估](docs/validation/2026-12-15-reddot.md) · [数值结果](docs/validation/reddot_photo_sweep.csv) |
+| 开发约束、模块地图、改动后的检查命令 | [开发指南第 0 节及 A/B 节](docs/DEV_GUIDE.md) |
+| 启动、标定与双端同步 | [README](README.md) |
+| ROS / ZMQ、日志、现场档案、机载巡逻与模拟场景 | [接口文档](docs/INTERFACE.md) |
+| 下视测距、离地保护和后续 GNSS 设计 | [TFmini Plus](docs/TFMINI_PLUS.md) · [高度保护](docs/HEIGHT_PROTECTION_TASK.md) · [导航传感器设计](docs/NAV_SENSORS.md) |
+
+## 协作约定
+
+- 用中文沟通。现场时间有限，优先检查网页档案能否解决问题，说明生效值、适用模式和验证方法。区分静态校验、离线仿真与实机结果。
+- 修改代码前读开发指南第 0 节。机载兼容 Python 3.8，保留飞行层与 OpenCV 的依赖边界、模式隔离和双端版本检查。涉及实机配置时核对机载版本与生效档案。
+- 离线检查用 `--dry-run`。实飞入口去掉该参数后可能进入解锁和起飞流程。网页预览不检查实时机况。
+- 新的场测结论或决策写入[项目记忆](docs/PROJECT_MEMORY.md)。详细数据按日期存入 `docs/validation/` 并在这里补链接，注明版本、条件和证据来源。尚未采用的建议保留为候选项。

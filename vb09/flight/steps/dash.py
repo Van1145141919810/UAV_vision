@@ -100,6 +100,8 @@ class Commit(Step):
         return True
 
     def run(self, ctx, lock):
+        if ctx.plan is None or not ctx.plan.ok:
+            ctx.fail("缺少可执行的冲刺计划")
         P = ctx.plan
         ctx.set_seg("commit", "等确认")
         rospy.logwarn("=" * 64)
@@ -118,49 +120,60 @@ class Commit(Step):
             if ctx.keys is None:
                 ctx.fail("要按键确认冲刺, 但没有终端键盘")
             back = "回手动段" if (C.GATE_ABORT_TO_MANUAL and ctx.back_ok) else "降落"
-            rospy.logwarn(f"[gate] ★★ 按 G 冲刺 (之后不能中止, 只有 X 停桨)  |  M / 方向键 = 不冲了, 回手动段  "
+            rospy.logwarn(f"[gate] ★★ 按 {go_key.upper()} 冲刺 (之后不能中止, 只有 X 停桨)  |  M / 方向键 = 不冲了, 回手动段  "
                           f"|  L = 降落  |  {C.GATE_CONFIRM_TIMEOUT:.0f}s 不按 = {back}")
         rospy.logwarn("=" * 64)
-        t_end = rospy.Time.now().to_sec() + C.GATE_CONFIRM_TIMEOUT
-        while C.GATE_CONFIRM_DASH or need_y:
-            P = ctx.plan
-            ctx.hold(P.S)
-            ctx.tick()
-            if go_key in ctx.flags:
-                if not self.on_go(ctx):
-                    t_end = rospy.Time.now().to_sec() + C.GATE_CONFIRM_TIMEOUT
-                    P = ctx.plan
-                    need_y = need_y or bool(P.need_confirm)
-                    go_key = 'y' if need_y else 'g'
-                    rospy.logwarn(f"[gate] ★★ 计划已更新: {P.summary()} —— 再按 {go_key.upper()} 冲刺 | M = 回手动段")
-                    continue
-                rospy.logwarn(f"[gate] {go_key.upper()} → 冲刺 {P.v:.2f} m/s")
-                break
-            if need_y and 'g' in ctx.flags:
-                rospy.logwarn(f"[gate] 这次降速了 ({P.v:.2f} < {C.DASH_V:.2f} m/s), G 不算 —— 接受就按 Y, 不接受按 M")
-            now = rospy.Time.now().to_sec()
-            if now > t_end:
-                ctx.fail(f"{C.GATE_CONFIRM_TIMEOUT:.0f}s 没按 {go_key.upper()}")
-            if now - ctx.t_log > 5.0:
-                ctx.t_log = now
-                lv = ctx.gate_in.latest_valid()
-                if lv is not None and ctx.locked:
-                    d = gp.vnorm(gp.vsub(lv["c"], ctx.locked["c"])) * 100
-                    rospy.loginfo(f"    [commit] 等 G … 最新识别和锁定值差 {d:.0f}cm")
-        if not (C.GATE_CONFIRM_DASH or need_y):
-            self.on_go(ctx)                       # 不用确认: 照样做最后检查 (跟踪类目标可能重锁), 结果不拦冲刺
-        P = ctx.plan
-        # 停稳在起跑点
-        t_end = rospy.Time.now().to_sec() + C.GATE_START_WAIT
+        # 复核失败不重置时限。自动分支同样必须通过检查，拒绝后走原有退出流程。
+        deadline = rospy.Time.now().to_sec() + C.GATE_CONFIRM_TIMEOUT
+        require_release = False
         while True:
-            p, v = ctx.pos(), ctx.vel()
-            e = gp.vnorm(gp.vsub(p, P.S))
-            if e < C.GATE_START_TOL and gp.vnorm(v) < C.GATE_START_V_MAX:
-                return lock
-            if rospy.Time.now().to_sec() > t_end:
-                ctx.fail(f"起跑前没停稳: 离 S {e:.2f}m, 速度 {gp.vnorm(v):.2f}m/s")
-            ctx.hold(P.S)
-            ctx.tick()
+            P = ctx.plan
+            manual = C.GATE_CONFIRM_DASH or need_y
+            if manual:
+                ctx.hold(P.S)
+                ctx.tick()
+                now = rospy.Time.now().to_sec()
+                if now > deadline:
+                    ctx.fail(f"{C.GATE_CONFIRM_TIMEOUT:.0f}s 内未通过 {go_key.upper()} 确认")
+                if require_release:
+                    require_release = bool({"g", "y"} & ctx.flags)
+                    continue
+                if need_y and 'g' in ctx.flags:
+                    rospy.logwarn(f"[gate] 这次降速了 ({P.v:.2f} < {C.DASH_V:.2f} m/s), G 不算 —— 接受就按 Y, 不接受按 M")
+                if go_key not in ctx.flags:
+                    if now - ctx.t_log > 5.0:
+                        ctx.t_log = now
+                        lv = ctx.gate_in.latest_valid()
+                        if lv is not None and ctx.locked:
+                            d = gp.vnorm(gp.vsub(lv["c"], ctx.locked["c"])) * 100
+                            rospy.loginfo(f"    [commit] 等 {go_key.upper()} … 最近有效识别和锁定值差 {d:.0f}cm")
+                    continue
+
+            # 按键当拍和等稳期间每拍都检查。任何一次否决都作废本次授权。
+            settle_end = rospy.Time.now().to_sec() + C.GATE_START_WAIT
+            while self.on_go(ctx):
+                p, v = ctx.pos(), ctx.vel()
+                e = gp.vnorm(gp.vsub(p, P.S))
+                if e < C.GATE_START_TOL and gp.vnorm(v) < C.GATE_START_V_MAX:
+                    if manual:
+                        rospy.logwarn(f"[gate] {go_key.upper()} → 冲刺 {P.v:.2f} m/s")
+                    return lock
+                if rospy.Time.now().to_sec() > settle_end:
+                    ctx.fail(f"起跑前没停稳: 离 S {e:.2f}m, 速度 {gp.vnorm(v):.2f}m/s")
+                ctx.hold(P.S)
+                ctx.tick()
+
+            if not manual:
+                ctx.fail("自动冲刺复核未通过，取消本次起跑")
+            require_release = True
+            if ctx.plan is not P:
+                lock = ctx.locked
+                need_y = need_y or bool(ctx.plan.need_confirm)
+                go_key = 'y' if need_y else 'g'
+                ctx.set_seg("commit", "重锁后等确认")
+                rospy.logwarn(f"[gate] ★★ 计划已更新: {ctx.plan.summary()} —— 再按 {go_key.upper()} 冲刺 | M = 回手动段")
+            else:
+                rospy.logwarn(f"[gate] ★★ 未放行，观测恢复后请重新按 {go_key.upper()} | M = 回手动段")
 
 
 class Dash(Step):

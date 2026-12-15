@@ -4,6 +4,8 @@ stage14_mission.py (原 stage12_gate.py) 离线仿真: 桩 rospy + 一个粗糙�
   python3 run_sim.py normal|stuck|shadow|virtual|nonormal|oblique|noring|lowbatt|dock|dock_nonormal|dock_vscan|dock_reddot|dash_reddot|dock_reddot_side  [--set K=V ...]
 红点场景 (dock_reddot / dash_reddot, 2026-11-08): 目标在 9 m 外, 假识别模拟桥里的 Locator —— 选点回显 (/gate/select)、候选列表、
 σ 随距离变小、飞机横向 / 竖直换过 ≥ 0.4 m 视角才给法向; dash_reddot 另有一个低分干扰 (自动选点不该选它)。
+20 cm 像素闭环: patrol_dot20_dock / patrol_dot20_dash / patrol_dot20_side_dash / patrol_dot20_loss
+  (自动模拟终端输入，需 numpy、cv2、pyzmq、msgpack，见 tools/reddot_mission_test.py)。
 不是飞行动力学仿真 —— 只用来跑通状态机、检查时间表/停止点/遥测字段和日志。
 """
 import json
@@ -28,7 +30,14 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-patrol = scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
+dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash")
+dot20 = dot20_dash or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
+if dot20:
+    import dot20 as fixture
+    # 仅此独立模拟进程用单调时基，避免主机对时回跳破坏采集时间和 ROS 桩。
+    epoch = time.time() - time.monotonic()
+    time.time = lambda: epoch + time.monotonic()
+patrol = dot20 or scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
 height_local = scenario in ("dock_height_local", "dock_height_local_estimate_loss")
 height_active = height_local or scenario in ("dock_height", "dock_height_blind", "dock_height_land_refused")
 height_blind = scenario == "dock_height_blind"
@@ -57,11 +66,15 @@ if RD and _yaw:
     N = unit([N[0] * math.cos(_a) - N[1] * math.sin(_a), N[0] * math.sin(_a) + N[1] * math.cos(_a), 0.0])
 if scenario == "oblique":
     N = unit([-1.0, -0.6, 0.0])            # 斜 31°: 进入方向会被限到 20°
+if dot20:
+    C = fixture.CENTER.tolist()
+    face_yaw = {"patrol_dot20_dash": 70, "patrol_dot20_side_dash": 115}.get(scenario, 25)
+    N = (-fixture.direction(face_yaw)).tolist()
 d_ = [-N[0], -N[1], -N[2]]                 # 靶面轴: right = normalize(d × z), up = right × d
 RIGHT = unit([d_[1], -d_[0], 0.0])
 UP = [RIGHT[1] * d_[2] - RIGHT[2] * d_[1], RIGHT[2] * d_[0] - RIGHT[0] * d_[2],
       RIGHT[0] * d_[1] - RIGHT[1] * d_[0]]
-AIM = [C[i] + 0.08 * RIGHT[i] - 0.05 * UP[i] for i in range(3)]
+AIM = C if dot20 else [C[i] + 0.08 * RIGHT[i] - 0.05 * UP[i] for i in range(3)]
 D_BACK, L_F, L_R = 4.0, 0.30, 0.30
 V_TEAR = 0.6 if scenario != "stuck" else 99.0
 SCAN_Z = [1e9, -1e9]                       # dock_vscan: 看到目标以来飞机高度的 [最低, 最高]
@@ -74,11 +87,14 @@ DISTRACT = [C[0] + 0.3, C[1] - 1.2, C[2] + 0.2]                        # dash_re
 
 sites = tempfile.mkdtemp()
 with open(os.path.join(sites, "sim.conf"), "w") as f:
+    radius = 16 if dot20 else {"dash_reddot": 14, "dock_reddot_side": 6.5}.get(scenario, 10)
     f.write("task=穿环\nscene=室内\ntakeoff_h=1.5\nz_low=0.8\nz_high=2.2\nxy_radius=%g\n"
-            % {"dash_reddot": 14, "dock_reddot_side": 6.5}.get(scenario, 10) +
+            % radius +
             "dash_v=2.5\nd_back=%.2f\nd_rear=2.0\nd_side=2.0\nl_f=%.2f\nl_r=%.2f\nw_half=0.25\n"
             % (D_BACK, L_F, L_R))
-    if scenario.startswith("dock") or patrol:
+    if dot20_dash:
+        f.write("mode=冲刺\n")
+    elif scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
     if height_active:
         f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
@@ -87,7 +103,11 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
     if scenario in ("dock_vscan", "dock_reddot"):
         f.write("vscan=0.3\n")                      # 停靠后上下扫描 (2026-11-05)
     if patrol:
-        if scenario == "patrol_fast":
+        if dot20:
+            plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5,
+                        turn_rate_deg_s=25, scan_step_deg=45, dwell_s=1.5,
+                        waypoints=[dict(id="P1", x_m=1.2, y_m=0., z_m=1.5)])
+        elif scenario == "patrol_fast":
             plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=2.0,
                         turn_rate_deg_s=45, scan_step_deg=90, dwell_s=0.5,
                         waypoints=[dict(id="P1", x_m=3.5, y_m=0.5, z_m=1.8),
@@ -171,6 +191,8 @@ class Vehicle(object):
             self.v = [0.0, 0.0, 0.0]
         # ---- 纸
         along = dot([self.p[i] - C[i] for i in range(3)], N)
+        if dot20:
+            scene.check_clearance(self.p, along)
         nose = along - L_F                   # 机头相对纸面 (正 = 还没到)
         vn = -dot(self.v, N)
         if self.paper == "intact" and nose <= 0.0 and vn > 0:
@@ -281,7 +303,16 @@ rospy._services.update({"/mavros/set_mode": set_mode, "/mavros/cmd/arming": armi
                         "/mavros/cmd/command": command, "/mavros/param/get": param_get})
 
 telem = []
-rospy.Subscriber("/flight_ctrl/telemetry", None, lambda m: telem.append(json.loads(m.data)))
+
+
+def on_telemetry(m):
+    data = json.loads(m.data)
+    telem.append(data)
+    if dot20:
+        scene.operator(data, veh)
+
+
+rospy.Subscriber("/flight_ctrl/telemetry", None, on_telemetry)
 config = []
 rospy.Subscriber("/flight_ctrl/config", None, lambda m: config.append(json.loads(m.data)))
 
@@ -296,7 +327,12 @@ def _on_select(m):
                    trk_id=c.get("trk_id"))
 
 
-rospy.Subscriber("/gate/select", None, _on_select)
+if dot20:
+    scene = fixture.Scene(N, loss=scenario == "patrol_dot20_loss")
+    vision_thread = threading.Thread(target=scene.process, daemon=True)
+    vision_thread.start()
+else:
+    rospy.Subscriber("/gate/select", None, _on_select)
 
 
 def reddot_status(st, p, dist, rel):
@@ -400,7 +436,9 @@ def sim_loop():
         elif k % 200 == 0:
             rospy._pub("/mavros/battery", BatteryState())
             rospy._pub("/vision_bridge/cam", String(json.dumps({"cfg": {"mode": "gate_gcs"}})))
-        if k % 13 == 0 and scenario != "noring":         # ~15Hz 识别, 延迟 0.25s
+        if k % 13 == 0 and dot20:
+            scene.capture(now, veh.p, q)
+        elif k % 13 == 0 and scenario != "noring":         # ~15Hz 识别, 延迟 0.25s
             p, yaw = list(veh.p), veh.yaw
             rel = [C[i] - p[i] for i in range(3)]
             dist = math.sqrt(dot(rel, rel))
@@ -484,6 +522,12 @@ if os.environ.get("SIM_WEB_SEL"):                 # 手动测试: 起飞前网�
 t_start = time.time()
 rc = S.main()
 rospy.signal_shutdown("done")
+if dot20:
+    scene.queue.put(None)
+    vision_thread.join(timeout=2.)
+    assert not vision_thread.is_alive()
+    os.close(scene.tty)
+    sys.stdin.close()
 time.sleep(0.1)
 
 # ---------------- 结果 ----------------
@@ -579,7 +623,10 @@ if patrol:
     assert any(p["state"] == "waiting" for p in progress), "没有进入终端待命"
     assert any(p["state"] == "patrol_transit" for p in progress), "没有收到终端 T 或没有开始巡航"
     assert veh.land_requests == 1 and not veh.armed and not veh.disarm_air
-    if scenario == "patrol_handoff_dock":
+    if dot20:
+        scene.verify(veh, telem, segs, dot20_dash)
+        assert rc == 0, rc
+    elif scenario == "patrol_handoff_dock":
         assert any(p["state"] == "patrol_review" for p in progress), "没有进入人工确认阶段"
         assert any(p["state"] == "patrol_handoff" and p.get("track_id") == 1 for p in progress), "没有触发巡逻移交"
         assert tk is not None and tk.get("step") == "locked" and (tk.get("sel") or {}).get("trk_id") == 1, f"红点未锁定: {tk}"
