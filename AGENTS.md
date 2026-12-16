@@ -9,7 +9,7 @@
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |
 | J 正常降落、L 请求 PX4 紧急降落与连发回归 | [双键操作与验证](docs/validation/2026-12-16-landing-keys.md) |
-| 冲刺按键连发排查及旧单键方案记录 | [复现与验收标准](docs/validation/2026-12-15-confirm-landing.md) · [按键诊断](docs/validation/commit_key_repeat.py) |
+| 已知问题 [#31](https://github.com/forlwow/UAV_vision/issues/31) · 冲刺 G/Y 积压与长按连发 | [复现与验收标准](docs/validation/2026-12-15-confirm-landing.md) · [按键诊断](docs/validation/commit_key_repeat.py) |
 | 当前 20 cm 红点搜索、人工取消、斜视抵近、穿环和失联回归 | [回归说明](docs/validation/2026-12-15-dot20.md) · [测试入口](tools/reddot_mission_test.py) |
 | 网页定高切换、短草地滤波、穿环交接与异常处理 | [激光辅助定高设计（待实施）](docs/LASER_HEIGHT_DESIGN.md) · [离线算例](docs/validation/height_fusion_examples.py) |
 | 四航点耗时、连续旋转估算、运动模糊测试、照片检测与闭环仿真 | [2026-12-15 验证记录](docs/validation/2026-12-15.md) |
@@ -21,6 +21,7 @@
 
 ## 协作约定
 
+- 新分支按用途命名，如 `feat/dock-follow`、`fix/patrol-review`、`test/reddot`。三维场景仿真单独在本地仓库开发，不推送到 GitHub。详见[项目记忆](docs/PROJECT_MEMORY.md#开发与同步边界)。
 - 用中文沟通。现场时间有限，优先检查网页档案能否解决问题，说明生效值、适用模式和验证方法。区分静态校验、离线仿真与实机结果。
 - 修改代码前读开发指南第 0 节。机载兼容 Python 3.8，保留飞行层与 OpenCV 的依赖边界、模式隔离和双端版本检查。涉及实机配置时核对机载版本与生效档案。
 - 离线检查用 `--dry-run`。实飞入口去掉该参数后可能进入解锁和起飞流程。网页预览不检查实时机况。
