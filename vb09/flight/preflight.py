@@ -91,7 +91,8 @@ def print_config_summary():
         if "v_hit" in pv:
             L(f"             撞纸 {pv['v_hit']:.2f} m/s (撕纸下限 {C.V_TEAR_MIN:.2f})  冲刺 {pv['t_dash']:.2f}s")
     if "dock" in _ms.sections(C.MISSION_MODE):
-        L(f"  停靠: 目标前 {C.GATE_DOCK_D:.2f} m  悬停 {C.GATE_DOCK_HOLD_S:.0f} s  水平范围 {C.GATE_XY_MAX:.2f} m"
+        action = "跟随红点" if C.GATE_DOCK_FOLLOW else "悬停"
+        L(f"  停靠: 目标前 {C.GATE_DOCK_D:.2f} m  {action} {C.GATE_DOCK_HOLD_S:.0f} s  水平范围 {C.GATE_XY_MAX:.2f} m"
           + (f"  上下扫描 ±{C.GATE_VSCAN_DZ:.2f} m" if C.GATE_VSCAN_DZ > 0 and _ms.uses(C.MISSION_MODE, "scan") else ""))
     L(f"  识别: 距离 [{C.GATE_D_MIN:.1f}, {C.GATE_D_MAX:.1f}] m  单帧σ 横<{C.GATE_SD_MAX_CM:.0f}/深<{C.GATE_SD_ALONG_MAX_CM:.0f}cm (环心观测放宽到 {C.GATE_SD_ALONG_PER_M_CM:.1f}cm×距离)  "
       f"锁定σ 横<{C.GATE_LOCK_SD_LAT_CM:.0f}/深<{C.GATE_LOCK_SD_ALONG_CM:.0f}cm  "

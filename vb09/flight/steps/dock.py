@@ -15,7 +15,7 @@ VScan     (2026-11-05, GATE_VSCAN_DZ > 0 才做; = 0 时什么都不做, 也不�
           (3 m 处 ±0.3 m ≈ 11°; 原地转头不行 —— 光心只挪几 cm)。扫完再等 GATE_VSCAN_WAIT_S 秒拿法向:
             拿到 → lock["n"] 换成它 (以后的冲刺按法向进入), 打印它和停靠方向的夹角
             没拿到 → 打印原因 (/gate/status 的 n_why), 照旧按视线方向, 不算失败
-Hold      在 S 悬停 GATE_DOCK_HOLD_S 秒; gate.csv 照常每拍一行。结束时打印验收数:
+Hold      启用跟随时，仅跟踪类目标在锁定后随目标平移。否则在 S 悬停 GATE_DOCK_HOLD_S 秒，结束时打印验收数:
             停靠误差 (飞机位置离 S, 中位数 / 最大)   要求 < 20 cm
             aim 横向抖动 (每帧观测投到靶面 h / v 的标准差)   要求 < 3 cm
           然后回手动段 (换位置 T 再来 / J 正常降落 / L 紧急降落), 和影子模式一样
@@ -149,11 +149,121 @@ def _sd(xs):
     return math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1))
 
 
+def _follow_sample(ctx, lock, seq, now):
+    """跟随只认本轮切换后、新鲜且实际命中的同一条双目轨迹。"""
+    st, s = ctx.gate_in.current_observation()
+    if (not s or not st or st.get("stage") != "follow" or st.get("published") is not True
+            or st.get("ver_bad") or st.get("pose") != "ok" or st.get("age_ms") != 0
+            or s.get("src") not in ("dot_fused", "dot_stereo")):
+        return None, "等待有效双目命中"
+    sel = s.get("sel") or {}
+    if (sel.get("mode") != "follow" or sel.get("state") != "bound" or sel.get("seq") != seq
+            or sel.get("trk_id") != lock.trk_id or st.get("trk_id") != lock.trk_id):
+        return None, "选点或轨迹已改变"
+    if (not -0.05 <= now - s["recv"] <= C.GATE_STATUS_MAX_AGE
+            or not -0.05 <= now - s["t"] <= min(C.GATE_STATUS_MAX_AGE, C.GATE_CAP_MAX_AGE)):
+        return None, "观测过期"
+    sig = s["sig"]
+    if (not all(math.isfinite(x) for x in (*s["aim"], *sig)) or min(sig) < 0
+            or max(sig[:2]) > 2 * C.GATE_LOCK_SD_LAT_CM or sig[2] > C.GATE_LOCK_SD_ALONG_CM):
+        return None, "双目位置不确定度过大"
+    return s, None
+
+
+def _follow(ctx, lock):
+    """锁定方向固定。相对停靠点随三维目标平移，机头限速转向当前视线。"""
+    chosen = (ctx.track or {}).get("sel") or {}
+    if (not lock or not lock.get("locked") or getattr(lock, "d_in", None) is None or type(lock.trk_id) is not int
+            or type(getattr(lock, "sel_seq", None)) is not int or chosen.get("seq") != lock.sel_seq
+            or chosen.get("trk_id") != lock.trk_id):
+        ctx.fail("停靠跟随缺少一致的锁定轨迹")
+    direction, D = lock.d_in, C.GATE_DOCK_D
+    start = rospy.Time.now().to_sec()
+    end = start + C.GATE_DOCK_HOLD_S
+    speed = min(C.GATE_DOCK_FOLLOW_V, C.GATE_REPO_V)
+    ctx.set_seg("hold", f"跟随红点 {C.GATE_DOCK_HOLD_S:g}s，保持 {D:.2f}m，指令 ≤ {speed:.2f}m/s")
+    sp, aim = ctx.pos(), lock.aim
+    ctx.dock = dict(follow=True, d=D, dir_src="锁定方向", S=_r(sp), t_end=round(end, 2), done=False)
+    ctx.track.update(step="follow", why="等待视觉桥确认", sig=None, S=_r(sp), aim=None)
+    seq = ctx.gate_in.send_select(dict(mode="follow", trk_id=lock.trk_id, from_seq=lock.sel_seq),
+                                  why="停靠跟随")
+    last_good, last_stamp, dt = start, None, 0.
+    hits, active = 0, False
+    try:
+        while True:
+            now = rospy.Time.now().to_sec()
+            p = ctx.pos()
+            s, why = _follow_sample(ctx, lock, seq, now)
+            if s and geom.vnorm(geom.vsub(s["aim"], aim)) > C.GATE_APPR_JUMP:
+                s, why = None, "目标跳变"
+            if not s:
+                hits = 0
+                if active:
+                    sp = p                  # 仅重锚一次，不能逐拍跟着漂移
+                    rospy.logwarn("[gate] 跟随暂停，定点等待：" + why)
+                active = False
+            elif s["t"] != last_stamp:
+                last_stamp = s["t"]
+                hits += 1
+                # 每张新图只滤一次，重获时同样要求连续三张。
+                aim = geom.vadd(aim, geom.vmul(geom.vsub(s["aim"], aim), .45))
+                if hits >= 3:
+                    if not active:
+                        rospy.loginfo("[gate] 已连续收到三帧双目观测，开始跟随")
+                    last_good, active = now, True
+            if active:
+                goal = geom.vsub(aim, geom.vmul(direction, D))
+                off = geom.vsub(goal, ctx.origin)
+                if (math.hypot(*off[:2]) > C.GATE_XY_MAX
+                        or not C.GATE_Z_MIN_DZ <= off[2] <= C.GATE_Z_MAX_DZ
+                        or geom.vdot(geom.vsub(aim, p), direction) <= 0):
+                    ctx.hold(p)
+                    ctx.fail("跟随停靠点超出范围或目标已在身后")
+                delta = geom.vsub(goal, sp)
+                length = geom.vnorm(delta)
+                if length > .02:
+                    trial = geom.vadd(sp, geom.vmul(delta, min(1., speed * dt / length)))
+                    if geom.vnorm(geom.vsub(trial, p)) <= C.GATE_REPO_LEASH:
+                        sp = trial
+                    else:
+                        ctx.hold(p)
+                        ctx.fail("跟随指令与实际位置偏差过大")
+                ctx.yaw_step(math.atan2(aim[1] - p[1], aim[0] - p[0]), dt)
+                ctx.dock.update(aim=_r(aim), err_cm=round(100 * geom.vnorm(geom.vsub(goal, p)), 1),
+                                distance=round(math.hypot(aim[0] - p[0], aim[1] - p[1]), 3))
+                ctx.track.update(aim=_r(aim), sig=_r(s["sig"], 1))
+            else:
+                why = why or "等待连续双目命中"
+                ctx.dock.update(distance=None, err_cm=None, aim=None)
+                ctx.track.update(aim=None, sig=None)
+            ctx.track.update(why=why, S=_r(sp))
+            ctx.dock.update(S=_r(sp), following=active)
+            ctx.hold(sp)
+            if now - last_good >= C.GATE_DOCK_FOLLOW_LOSS_S or (now >= end and not active):
+                ctx.fail("跟随结束，未持续获得可信双目观测：" + (why or "观测中断"))
+            if now >= end:
+                break
+            if now - ctx.t_log > 1.0:
+                ctx.t_log = now
+                log_progress(f"    [跟随] 剩余 {end-now:.1f}s  " +
+                             (f"水平距离 {ctx.dock['distance']:.2f}m  相对误差 {ctx.dock['err_cm']:.1f}cm"
+                              if active else why))
+            dt = ctx.tick()
+    finally:
+        ctx.dock.update(following=False, done=True)
+        ctx.gate_in.send_select({"mode": "none"}, why="结束停靠跟随")
+    ctx.outcome = "dock"
+    ctx.again("跟随结束，T 重新选点，J 正常降落 / L 紧急降落")
+    return lock
+
+
 class Hold(Step):
     name = "hold"
     vel_lim = "pre"
 
     def run(self, ctx, lock):
+        if C.GATE_DOCK_FOLLOW and ctx.gate_in.tracked:
+            return _follow(ctx, lock)
         S = getattr(lock, "standoff", None) or ctx.pos()
         d_in = getattr(lock, "d_in", None)
         T = C.GATE_DOCK_HOLD_S

@@ -37,7 +37,7 @@ FLIGHT_DIR = os.path.join(ROOT, "vb09", "flight")
 # 区 → 参数 (旋钮写的 + 只属于这个区、没有旋钮的)
 EXTRA = {
     "dash": {"GATE_SLOW_POLICY", "DASH_V_MIN", "DASH_V_STEP", "D_ALIGN_MIN", "AIM_MARGIN"},
-    "dock": {"GATE_DOCK_D"},                     # 派生量 (derive): = dock_dist 或 GATE_DOCK_D_AUTO
+    "dock": {"GATE_DOCK_D", "GATE_DOCK_FOLLOW", "GATE_DOCK_FOLLOW_V", "GATE_DOCK_FOLLOW_LOSS_S"},
 }
 
 # 步骤以外读区参数的地方: (文件, 参数) → 为什么不影响别的模式

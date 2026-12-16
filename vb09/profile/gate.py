@@ -59,6 +59,9 @@ GATE_KNOBS = [
          warn_lo=(3.0, "短于建议停靠悬停 3 s，统计帧数偏少"),
          warn_hi=(300.0, "超过建议停靠悬停 300 s，请核对电池续航"),
          help="在停靠点悬停多久 (默认 20), 期间 gate.csv 照常记录; 结束打印停靠误差和 aim 抖动"),
+    dict(key="dock_follow", tasks=["gate"], section="dock", type="choice", unit="", label="停靠后动作", group="穿环",
+         choices=["定点悬停", "跟随红点"],
+         help="默认定点悬停。跟随红点为实验功能，先静止锁定，再沿原方向保持停靠距离和同高。丢失先悬停，超时退出。"),
     dict(key="repo_v", tasks=["gate"], adv=True, type="float", unit="m/s", label="抵近与摆位速度", group="穿环",
          min=0.2, max=2.5,
          warn_hi=(1.2, "超过建议抵近与摆位速度 1.2 m/s，请核对对正收敛与刹车距离"),
@@ -224,6 +227,8 @@ def _build_gate_overrides(knobs, view):
         ov[pname] = knobs[k]
     if given:
         rep.append("穿环: " + "  ".join("%s=%s" % (pn, _c._fmt(knobs[k])) for k, pn in given))
+    if knobs.get("dock_follow") is not None:
+        ov["GATE_DOCK_FOLLOW"] = knobs["dock_follow"] == "跟随红点"
     if knobs.get("allow_slow") is not None:
         ov["GATE_SLOW_POLICY"] = {"否": 0, "确认": 1, "是": 2}[knobs["allow_slow"]]
         rep.append("场地不够时降速: %s" % knobs["allow_slow"])
@@ -375,6 +380,14 @@ def _check_dock(g, E, W):
     """区 dock: 停靠距离 (原 _check_gate 的停靠部分)。"""
     get = g.get
     dd = get("GATE_DOCK_D_STOP") or 0.0
+    if get("GATE_DOCK_FOLLOW"):
+        if not _tracked(g):
+            E.append("跟随红点需要将目标类型设为红点，或将停靠后动作改为定点悬停")
+        if get("GATE_REQUIRE_NORMAL"):
+            E.append("跟随红点沿锁定方向平移，不提供逐帧法向，不能与 GATE_REQUIRE_NORMAL 同用")
+        if not 0 < get("GATE_DOCK_FOLLOW_V", 0) <= 0.3 or not 0 < get("GATE_DOCK_FOLLOW_LOSS_S", 0) <= 5:
+            E.append("停靠跟随速度需在 (0, 0.3] m/s，丢失超时需在 (0, 5] s")
+        W.append("实验性跟随红点，锁定后允许三轴移动，需使用支持跟随的机载视觉桥")
     if dd < 0:
         E.append("停靠距离 GATE_DOCK_D_STOP=%.2f < 0 (0 = 自动)" % dd)
     if get("TARGET_KIND", "ring") == "reddot":
@@ -527,8 +540,9 @@ def _check_gate(g, *, protected_takeoff=False, patrol_mode=False):
     elif mode == "dock":
         dd = get("GATE_DOCK_D_STOP") or 0.0
         prefix = "巡逻确认后进入停靠模式" if patrol_mode else "停靠模式 (mode = 停靠)"
-        W.append("%s: 识别 → 飞到目标前 %.2f m%s 停住对正 → 悬停 %.0f s 记录检测 → 回手动段; 不冲刺"
-                 % (prefix, get("GATE_DOCK_D") or 0.0, "" if dd > 0 else " (自动)", get("GATE_DOCK_HOLD_S") or 0.0))
+        action = "跟随红点" if get("GATE_DOCK_FOLLOW") else "悬停"
+        W.append("%s: 识别 → 飞到目标前 %.2f m%s 停住对正 → %s %.0f s 记录检测 → 回手动段; 不冲刺"
+                 % (prefix, get("GATE_DOCK_D") or 0.0, "" if dd > 0 else " (自动)", action, get("GATE_DOCK_HOLD_S") or 0.0))
     vs = get("GATE_VSCAN_DZ") or 0.0
     if vs > 0 and "scan" not in act:
         W.append("上下扫描 vscan=%.2f m: 当前模式 (%s) 没有扫描这一步, 这一趟用不到" % (vs, _ms.MODE_SPECS.get(mode, {}).get("label", mode)))
@@ -614,6 +628,9 @@ def _dock_info(g):
     lo, hi = g.get("TELEOP_DZ_MIN") or 0.0, (g.get("MAX_HEIGHT") or 0.0) - 0.5
     out = {"d": d, "d_auto": not (g.get("GATE_DOCK_D_STOP") or 0) > 0, "hold": g.get("GATE_DOCK_HOLD_S"),
            "xy_soft": g.get("GATE_XY_MAX"), "vscan": vs}
+    if g.get("GATE_DOCK_FOLLOW"):
+        out.update(follow=True, follow_v=min(g["GATE_DOCK_FOLLOW_V"], g["GATE_REPO_V"]),
+                   follow_loss_s=g["GATE_DOCK_FOLLOW_LOSS_S"])
     if vs > 0 and "scan" in _ms.sections(g.get("MISSION_MODE", _ms.DEFAULT_MODE)):
         z_lo, z_hi = max(th - vs, lo), min(th + vs, hi)
         out.update(z_scan=[z_lo, z_hi],
@@ -661,7 +678,10 @@ def _gate_lines(g, d):
         L.append("机体          机头 %.2f m  机尾 %.2f m  半宽 %.2f m  → 瞄点离环心 ≤ %.2f m"
                  % (st.get("L_F"), st.get("L_R"), st.get("W_HALF"), gt.get("r_safe", float("nan"))))
     dk = d.get("dock")
-    if dk and not route:
+    if dk and dk.get("follow"):
+        L.append("停靠跟随      目标前 %.2f m  跟随 %.0f s  指令 ≤ %.2f m/s  丢失 %.1f s 退出"
+                 % (dk["d"], dk["hold"], dk["follow_v"], dk["follow_loss_s"]))
+    elif dk and not route:
         L.append("停靠          目标前 %.2f m%s  悬停 %.0f s" % (dk["d"], " (自动)" if dk.get("d_auto") else "",
                                                         dk.get("hold") or 0.0))
         if dk.get("z_scan"):

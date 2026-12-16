@@ -1,4 +1,5 @@
 """20 cm 红点离线场景。真值仅供成像和验收，任务只接收识别器输出。"""
+import json
 import math
 import os
 import pty
@@ -58,7 +59,7 @@ def render(rig, pose, disks):
 
 
 class Scene:
-    def __init__(self, normal, loss=False):
+    def __init__(self, normal, loss=False, follow=False, follow_loss=False):
         if Path(rospy.__file__).resolve() != ROOT / 'sim/stubs/rospy.py':
             raise RuntimeError('20 cm 场景只能运行在仓库内的 ROS 桩上')
         cv2.setNumThreads(1)
@@ -77,6 +78,9 @@ class Scene:
         self.normal = np.array(normal)
         self.min_margin = math.inf
         self.loss = loss
+        self.follow, self.follow_loss = follow, follow_loss
+        self.follow_start, self.motion = None, []
+        self.trace, self.following = [], False
         self.hidden = False
         self.reviews = []
         self.bound = []
@@ -92,15 +96,28 @@ class Scene:
         pose = np.eye(4)
         pose[:3, :3] = quat_to_R(*q)
         pose[:3, 3] = p
-        self.queue.put((now, pose @ self.extrinsic, self.hidden))
+        disks = self.disks
+        if self.follow_start is not None:
+            elapsed = now - self.follow_start
+            # 先静止锁定，再侧移 0.75m、远离 0.36m、升高 0.24m。中途遮挡。
+            fraction = min(1., max(0., (elapsed - 1.) / 7.))
+            center = CENTER + fraction * (.75 * direction(115) - .36 * self.normal + [0., 0., .24])
+            self.hidden = elapsed >= 4. and (self.follow_loss or elapsed < 4.35)
+            disks = [self.disks[0], disk(center, self.normal)]
+            if elapsed <= 12.:
+                self.motion.append((elapsed, list(p), center))
+                self.trace.append(dict(t=round(elapsed, 3), position=np.round(p, 4).tolist(),
+                                       quat_xyzw=np.round(q, 5).tolist(), target=center.round(4).tolist(),
+                                       hidden=self.hidden, following=self.following))
+        self.queue.put((now, pose @ self.extrinsic, [] if self.hidden else disks))
 
     def process(self):
         while not rospy.is_shutdown():
             item = self.queue.get()
             if item is None:
                 return
-            stamp, pose, hidden = item
-            left, right = render(self.rig, pose, [] if hidden else self.disks)
+            stamp, pose, disks = item
+            left, right = render(self.rig, pose, disks)
             fr = frame_from_msg(frame_to_msg(self.det.process(left, right, stamp)))
             time.sleep(max(0., stamp + .2 - time.time()))
             body, why = self.poses.at(stamp)
@@ -123,6 +140,9 @@ class Scene:
         patrol, gate = data.get('patrol') or {}, data.get('gate') or {}
         state, seg = patrol.get('state'), gate.get('seg')
         track = gate.get('track') or {}
+        if self.follow and seg == 'hold' and self.follow_start is None:
+            self.follow_start = time.time()
+        self.following = (gate.get('dock') or {}).get('following', False)
         if self.loss and track.get('step') == 'approach' and np.linalg.norm(CENTER - veh.p) < 8.5:
             self.hidden = True
         if seg in ('hold', 'commit') and track.get('step') == 'locked' and 'g' not in self.sent:
@@ -165,6 +185,9 @@ class Scene:
             assert self.hidden and 'locked' not in steps and 'commit' not in segs and 'dash' not in segs
             assert self.sent == ['t', 'n\n', 'y\n', 'l'] and veh.cross is None
             return
+        if self.follow:
+            self.verify_follow(telem, veh, segs, steps)
+            return
         assert 'refine' in steps and 'locked' in steps and self.front, (segs, self.bound[-1])
         assert steps.index('approach') < steps.index('refine') < steps.index('locked')
         assert any(d is not None and .18 < d < .22 for _, _, d in self.bound)
@@ -187,3 +210,27 @@ class Scene:
             assert self.sent == ['t', 'n\n', 'y\n', 'j']
             assert 'hold' in segs and 'dash' not in segs and veh.cross is None
             assert abs(along - 3.) < .15
+
+    def verify_follow(self, telem, veh, segs, steps):
+        if os.environ.get('SIM_FOLLOW_TRACE') and not self.follow_loss:
+            Path(os.environ['SIM_FOLLOW_TRACE']).write_text(json.dumps(self.trace), encoding='utf-8')
+        assert 'refine' in steps and 'follow' in steps and 'dash' not in segs and veh.cross is None
+        assert self.sent == ['t', 'n\n', 'y\n', 'j']
+        holds = [g['dock'] for m in telem for g in [m.get('gate') or {}]
+                 if g.get('seg') == 'hold' and (g.get('dock') or {}).get('follow')]
+        active = [i for i, d in enumerate(holds) if d['following']]
+        assert active and self.motion
+        pause = next(i for i in range(active[0], len(holds)) if not holds[i]['following'])
+        if self.follow_loss:
+            assert active[-1] < pause and len(holds) > pause + 5
+            assert all(d['S'] == holds[pause]['S'] for d in holds[pause:])
+            assert any('未持续获得' in ((m.get('gate') or {}).get('why') or '') for m in telem)
+            return
+        assert active[-1] > pause and len(holds) - active[-1] < 3
+        samples = [(t, np.array(p), c) for t, p, c in self.motion if 1. <= t <= 11.5]
+        assert samples[-1][0] > 11.
+        err = np.array([np.linalg.norm(p - c - 3. * self.normal) for t, p, c in samples])
+        distance = [np.linalg.norm((p - c)[:2]) for t, p, c in samples]
+        print('移动红点 真值水平距离 %.3f–%.3fm 相对位置误差 中位 %.3fm 最大 %.3fm 末段 %.3fm' %
+              (min(distance), max(distance), np.median(err), max(err), err[-1]))
+        assert max(abs(np.array(distance) - 3.)) < .20 and max(err) < .36 and err[-1] < .10

@@ -144,10 +144,11 @@ function renderPickers() {
     : !sup ? `<span class="sw danger">这种目标不支持这个模式 —— 校验会拒绝</span>`
     : sup[0] === "experimental" ? `<span class="sw warnn">实验性${sup[1] ? "：" + esc(sup[1]) : ""}</span>` : "";
   const shadowOld = /^\s*GATE_SHADOW\s*=\s*(True|true|1)\s*$/m.test($("#cfg-sets").value || "");
+  const follow = mode === "dock" && document.querySelector('[data-k="dock_follow"]')?.value === "跟随红点";
   box.innerHTML = `
     <div class="pick-row"><span class="pick-l">目标</span><div class="segs">${btns(elT, SCHEMA.targets || [], tgt, !elT.value)}</div></div>
     <div class="pick-row"><span class="pick-l">模式</span><div class="segs">${btns(elM, MS().modes, mode, !elM.value && !shadowOld)}</div></div>
-    <div class="pick-desc">${spec ? esc(spec.desc) : ""}
+    <div class="pick-desc">${follow ? "静止锁定 → 跟随移动红点 → 回手动段" : spec ? esc(spec.desc) : ""}
       ${spec ? `<span class="sw ${spec.drives ? "danger" : "okk"}">${spec.drives ? "这一趟会冲刺" : "不冲刺"}</span>` : ""}
       ${shadowOld ? `<span class="sw warnn">set.GATE_SHADOW = True（旧写法）→ 按影子飞</span>` : ""}
       ${supTxt}</div>`;
@@ -458,7 +459,8 @@ function dockEnvRows(d, row) {
     row("瞄点高度带", `${fx(d.z_band && d.z_band[0])} ~ ${fx(d.z_band && d.z_band[1])} m · 硬顶 ${fx(d.max_height, 1)} m`),
     row("起飞高度", takeoffHeightText(d)),
     row("水平", `范围 ${fx(d.xy_soft)} · 硬围栏 ${fx(d.xy_hard)} · 起降 ${fx(d.base_drift)} m`),
-    row("停靠", `目标前 ${fx(k.d)} m${k.d_auto ? "（自动）" : ""} · 悬停 ${fx(k.hold, 0)} s`),
+    row("停靠", `目标前 ${fx(k.d)} m${k.d_auto ? "（自动）" : ""} · ${k.follow ? "跟随红点" : "悬停"} ${fx(k.hold, 0)} s`),
+    k.follow ? row("跟随限制", `指令 ≤ ${fx(k.follow_v, 2)} m/s · 丢失即定点，${fx(k.follow_loss_s, 1)} s 后退出`) : "",
     fitTxt ? row("停靠点", esc(fitTxt)) : "",
     k.z_scan ? row("上下扫描", `高度 ${fx(k.z_scan[0])} → ${fx(k.z_scan[1])} m · 视角跨度 ` +
         (k.span_deg < k.span_min ? `<b class="warn">${fx(k.span_deg, 1)}°</b>（要 ≥ ${fx(k.span_min, 0)}°）`

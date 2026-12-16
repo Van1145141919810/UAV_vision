@@ -219,6 +219,11 @@ class MissionCtx:
 
     def used(self):
         """遥测 / 规划用的环: 锁定值 > 粗估 > 最新一帧。→ dict 或 None"""
+        if self.dock and self.dock.get("follow"):
+            if self.seg != "hold" or not self.dock.get("following"):
+                return None
+            return {"c": self.dock["aim"], "aim": self.dock["aim"], "sig": self.track["sig"],
+                    "n": gp.vmul(self.locked.d_in, -1.)}
         if self.locked:
             return self.locked
         if self.acq:
@@ -231,6 +236,8 @@ class MissionCtx:
 
     def n_used(self, u, p):
         """→ (法向, 来源)。没有法向时用"−进入方向"或视线方向代替 (网页靠它画靶面)。"""
+        if u and self.dock and self.dock.get("follow"):
+            return u["n"], "dock_dir"
         if u and u.get("n") is not None:
             return u["n"], "bridge"
         if self.plan is not None and self.plan.dir is not None:

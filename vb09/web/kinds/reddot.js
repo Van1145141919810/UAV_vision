@@ -10,7 +10,7 @@
 // =====================================================================
 const DOT = {pick: false, msg: "", msgT: 0, html: ""};
 const DOT_SEL = {none: "没选", pending: "等视线上出现候选", bound: "已选", lost: "选中的丢了 (按位置重新找)"};
-const DOT_STEP = {detect: "找目标 / 选点", approach: "抵近 (边飞边估)", refine: "判够不够准", locked: "已锁定"};
+const DOT_STEP = {detect: "找目标 / 选点", approach: "抵近 (边飞边估)", refine: "判够不够准", locked: "已锁定", follow: "停靠跟随"};
 const DOT_NST = {ok: "已定", frontal: "近正对 (按视线)", ambig: "两个解分不清", span: "视角跨度不够", few: "视角太少"};
 
 function dotActive() { return !!(S && S.gate && S.gate.kind === "reddot"); }
@@ -47,7 +47,8 @@ function renderDot(t) {
   const sg = Array.isArray(tk.sig) ? `σ 横 ${fx(tk.sig[0], 1)} / 竖 ${fx(tk.sig[1], 1)} / 深 ${fx(tk.sig[2], 1)} cm` :
              Array.isArray(s.aim_sd_cm) ? `σ ${s.aim_sd_cm.map(v => fx(v, 1)).join(" / ")} cm (xyz)` : "";
   const parts = [
-    observing ? "定点观察" : `选点: <b>${DOT_SEL[sel.state] || sel.state || "—"}</b>` + (nz(sel.trk_id) ? ` (轨迹 ${sel.trk_id})` : ""),
+    tg.dock?.follow ? (tg.dock.done ? "跟随结束" : tg.dock.following ? "跟随中" : "定点等待") :
+      observing ? "定点观察" : `选点: <b>${DOT_SEL[sel.state] || sel.state || "—"}</b>` + (nz(sel.trk_id) ? ` (轨迹 ${sel.trk_id})` : ""),
     tk.step ? `步骤: <b>${DOT_STEP[tk.step] || tk.step}</b>` + (nz(tk.rounds) && tk.rounds > 0 ? ` · 换视角 ${tk.rounds} 轮` : "") : "",
     tk.step === "approach" && nz(tk.dist_cmd) ? `停在 ${fx(tk.dist_cmd, 2)} m (方向按${tk.dir_src || "?"})` : "",
     sg,
