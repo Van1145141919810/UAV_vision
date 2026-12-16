@@ -373,6 +373,8 @@ class DotLocator(object):
     def reset(self):
         self.tracks, self.next_id = [], 1
         self._prev = None                    # dmem / 比例 / 选点保留: 和估计器状态无关
+        if (self.sel or {}).get("mode") == "follow":
+            self.sel = None                  # 重置后不能靠复用的编号恢复移动跟随
         self._sel_lost()
 
     def inherit(self, old):
@@ -381,7 +383,7 @@ class DotLocator(object):
             self._remember(old)
             self.dmem = list(old.dmem)[-16:]
             self.m_glob, self.sm_glob = old.m_glob, old.sm_glob
-            if old.sel is not None:
+            if old.sel is not None and old.sel.get("mode") != "follow":
                 self.sel = dict(old.sel)
                 self._sel_lost()
         except Exception:
@@ -429,6 +431,7 @@ class DotLocator(object):
         cmd: {"seq": int, "mode": "track" | "ray" | "none", "trk_id": int, "xn": float, "yn": float, "t_cap": float}
           track  选一条现有轨迹 (飞行脚本的自动选点 / 终端数字键)
           ray    按像素选 (网页点击): xn, yn = 校正左目归一化坐标; T_WC = 那一帧 (t_cap) 的相机位姿 (桥按 t_cap 插值)
+          follow 停靠锁定后从原选点切换到逐帧双目跟随，不按位置重挂
           none   取消选点 (回到"发布分数最高的")
         → 处理结果字符串 (桥打日志)。状态在 extra()["sel"] 里回显, 飞行脚本按 seq 核对。
         """
@@ -437,6 +440,19 @@ class DotLocator(object):
             mode = str(cmd.get("mode", ""))
         except Exception:
             return "坏指令"
+        if mode == "follow":
+            sl = self.sel or {}
+            tr = next((x for x in self.tracks if x.id == cmd.get("trk_id")), None)
+            if (tr is None or sl.get("state") != "bound" or sl.get("mode") != "track"
+                    or sl.get("trk_id") != tr.id or sl.get("seq") != cmd.get("from_seq")):
+                return "跟随请求与原选点不符"
+            # 只保留已选轨迹。静止阶段的多视角位置、法向不再用于运动估计。
+            self.tracks = [tr]
+            tr.ns.clear()
+            self.sel = dict(seq=seq, mode="follow", trk_id=tr.id, state="bound")
+            return "停靠跟随轨迹 %d (seq %d)" % (tr.id, seq)
+        if (self.sel or {}).get("mode") == "follow":
+            self.tracks, self.sel = [], None
         if mode == "none":
             self.sel = None
             return "取消选点 (seq %d)" % seq
@@ -599,7 +615,7 @@ class DotLocator(object):
         o.update(p=m * Z * ray, Rc=Rc, Z=Z, sZ=sZ, src=src, D=m * Z * o["d_px"] / self._f, s_lat=s_lat,
                  rho=Z * rn, srho=math.hypot(sZ * rn, s_mov), m=m)
 
-    def _refine(self, o, tr, rate, R_WR, t_WR):
+    def _refine(self, o, tr, rate, R_WR, t_WR, calibrate=True):
         """关联到轨迹 tr (或新轨迹, tr = None) 之后: 用这条轨迹的直径融合尺寸测距; 换成这条轨迹的比例; 攒直径样本。"""
         cfg, f = self.cfg, self._f
         moving = rate > cfg.rate_max_deg
@@ -628,9 +644,43 @@ class DotLocator(object):
         o["moving"] = moving
         o["D_trk"] = None if D is None else D * m
         # 攒直径样本: 要比"不用尺寸测距"更静 (半个 rate_max_deg) —— 慢转时的轻微模糊也会把长轴拉长
-        if tr is not None and rate <= 0.5 * cfg.rate_max_deg and o["Dst"] is not None and o["disp"] is not None \
+        if calibrate and tr is not None and rate <= 0.5 * cfg.rate_max_deg and o["Dst"] is not None and o["disp"] is not None \
                 and o["disp"] >= cfg.cal_disp_min * self.s:
             tr.dsamp.append(o["Dst"])
+
+    def _follow_frame(self, fr, obs, rate, R_WR, t_WR, t):
+        """单独的停靠观察窗口。只接受原位置附近唯一的双目命中，不外推或重挂。"""
+        tr = self.tracks[0]
+        # 先按视线筛选。近邻只在一侧相机可见时也有歧义，不能直接选唯一有深度的那个。
+        matches = []
+        rel = tr.x - t_WR
+        if 0 < t - tr.t_upd <= 2 * self.cfg.lost_timeout:
+            for o in obs:
+                ray = R_WR @ o["ray"] / o["rn"]
+                along = float(rel @ ray)
+                if along > 0 and np.linalg.norm(rel - along * ray) <= self.cfg.track_radius:
+                    matches.append(o)
+        fr.dbg["dot"] = {"tracks": [tr], "best": None}
+        o = matches[0] if len(matches) == 1 else None
+        if o is not None and o["Zst"] is not None:
+            self._refine(o, tr, rate, R_WR, t_WR, calibrate=False)
+        if (o is None or o["Zst"] is None or o["relax"]
+                or not np.linalg.norm(R_WR @ (o["Zst"] * tr.m * o["ray"]) - rel) <= self.cfg.track_radius
+                or not np.linalg.norm(o["zw"] - tr.x) <= self.cfg.track_radius):
+            fr.target, fr.stage = TargetState(), "lost"
+            self.sel["state"] = "lost"
+            return fr
+        tr.hit(t, o, 0.)
+        tr.x, tr.P, tr.t = o["zw"], o["Rw"], t
+        self.sel["state"] = "bound"
+        fr.dbg["dot"].update(best=tr, updated={tr.id: o})
+        fr.stage = "follow"
+        fr.target = TargetState(valid=True, pos_w=tr.x, cov_w=tr.P, src="dot_" + o["src"],
+                                age=0., dist=float(np.linalg.norm(tr.x - t_WR)))
+        fr.dots.append(DotObs(ok=True, src="stereo", p=o["p"], pix=(o["u"], o["v"]), diam_px=o["d_px"],
+                              metric_d=o["D"], sigma_lat=o["s_lat"], sigma_z=o["sZ"]))
+        fr.used.append(fr.target.src)
+        return fr
 
     # ---- 主入口 ----
     def update(self, fr: DotFrame, T_WC, t):
@@ -652,7 +702,7 @@ class DotLocator(object):
                 o, why = self._obs(c, relax=True)
                 if o is None:
                     continue
-                if self._near_sel(R_WR @ o["p"] * self.m_glob + t_WR, np.asarray(t_WR, float)):
+                if self.sel.get("mode") == "follow" or self._near_sel(R_WR @ o["p"] * self.m_glob + t_WR, np.asarray(t_WR, float)):
                     obs.append(o)
                     rej["mono_weak"] -= 1
                     rej["sel_relax"] = rej.get("sel_relax", 0) + 1
@@ -665,6 +715,8 @@ class DotLocator(object):
             return fr
         rate = self._rate(R_WR, t)
         fr.diag["rate_dps"] = round(rate, 1)
+        if (self.sel or {}).get("mode") == "follow":
+            return self._follow_frame(fr, obs, rate, R_WR, t_WR, t)
         self._remember()
         self.tracks = [tr for tr in self.tracks if t - tr.t_upd <= cfg.track_timeout]
         for o in obs:

@@ -103,11 +103,12 @@
 | `"track"` | `seq`, `trk_id` | 选定已有轨迹 ID（自动选点 / 键盘 `1–5` / 网页「选」按钮） |
 | `"ray"` | `seq`, `xn`, `yn`, `t_cap` | 按校正左目归一化视线选点（网页画面点击；桥按 `t_cap` 插值 `T_WC` 转世界视线，容差 `sel_ang_deg / sel_lat`，弱候选放行） |
 | `"none"` | `seq` | 取消选点（飞行脚本启动时 `init_select()` 会先发一条清空桥上一次运行残留的选点） |
+| `"follow"` | `seq`, `from_seq`, `trk_id` | 仅由停靠步骤发出，须匹配原绑定序号和轨迹。匹配后按当前双目观测更新，不重挂。网页选点不接受该指令 |
 
 **可靠性机制**：
 - 桥在每帧 `/gate/status.sel` 回显 `seq` 与 `state`；
 - `Detect` 只认本次运行发过的 `sent_seqs`；超过 1 s 未回显则按**原 `seq`** 重发（最多 4 次）；
-- 选中后桥**只发布该轨迹**，若丢失不自动切换成干扰红点，而按方位角持续尝试重挂。
+- 常规选点后，桥只发布该轨迹，丢失后按方位角尝试重挂。停靠跟随期间仅接受 `sel.mode=follow`、新序号、原轨迹 ID、`stage=follow` 且 `age_ms=0` 的双目命中。无效时定点等待，退出时清除选点。详见[跟随回归](validation/2026-12-16-dock-follow.md)。
 
 ---
 
@@ -137,7 +138,9 @@
 | `along` / `off [h,v]` / `pred_cross [h,v]` / `ttc` | 靶面实时投影与预计穿越点 |
 | `plan` / `brake` / `commit` | 冲刺计划路径点、降速说明、刹停点与提交状态 |
 | `dock` | 停靠模式状态：`S [3]`、`aim [3]`、`d`、`dir [3]`、`dir_src`、`err_cm`、`err_max_cm`、`aim_sd_cm [h,v,n]`、`done`、`ok` |
-| `track` | **跟踪类目标（红点）步骤状态**（`steps/track.py`）：`step`（`detect / approach / refine / locked`）、`sel`、`cands`、`d_stop`、`dist_cmd`、`S [3]`、`sd_along_cm`、`dir_src`、`rounds`、`sig [3]`、`n_state`、`relock`、`normal_skip`、`why` |
+| `track` | 跟踪类目标步骤状态，含 `step`（`detect / approach / refine / locked / follow`）、`sel`、`cands`、`d_stop`、`dist_cmd`、`S [3]`、`sd_along_cm`、`dir_src`、`rounds`、`sig [3]`、`n_state`、`relock`、`normal_skip`、`why` |
+
+当 `dock.follow=true` 时，`following` 表示正在跟随，`S` 为当前指令，`distance` 为估计水平距离（米），`err_cm` 为相对理想停靠点的瞬时三维误差（厘米）。暂停时两项测量为空。跟随时 `gate_used.n_src=dock_dir` 表示锁定方向，移动期间不再估计纸面法向。
 
 ### 4.2 `/flight_ctrl/config`（latched）与 `/flight_ctrl/status`（2 Hz）
 - `/flight_ctrl/config`：包含 `task`、`params` 与 `derived`（`mode`、`target`、`support`、`gate`、`dock`、`phase_envelope`、`speed_chain`），结构与 `--dry-run --json` 一致。

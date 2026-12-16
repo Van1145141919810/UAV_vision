@@ -34,7 +34,8 @@ G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
 dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash")
 dot20_height = scenario == "patrol_dot20_dock_height"
-dot20 = dot20_dash or dot20_height or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
+dot20_follow = scenario in ("patrol_dot20_follow", "patrol_dot20_follow_loss")
+dot20 = dot20_dash or dot20_height or dot20_follow or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
 if dot20:
     import dot20 as fixture
 patrol = dot20 or scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
@@ -110,6 +111,8 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             % (D_BACK, L_F, L_R))
     if dot20_dash:
         f.write("mode=冲刺\n")
+    elif dot20_follow:
+        f.write("mode=停靠\ndock_hold=12\ndock_follow=跟随红点\n")
     elif scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
     if height_active:
@@ -371,7 +374,8 @@ def _on_select(m):
 
 
 if dot20:
-    scene = fixture.Scene(N, loss=scenario == "patrol_dot20_loss")
+    scene = fixture.Scene(N, loss=scenario == "patrol_dot20_loss", follow=dot20_follow,
+                          follow_loss=scenario == "patrol_dot20_follow_loss")
     vision_thread = threading.Thread(target=scene.process, daemon=True)
     vision_thread.start()
 else:
@@ -609,7 +613,9 @@ if dk and dk.get("vscan"):
     vs = dk["vscan"]
     print("上下扫描: 高度 %s 视角跨度 %s° 法向 %s 和停靠方向差 %s° 原因 %s"
           % (vs.get("z"), vs.get("span_deg"), "有" if vs.get("n") else "无", vs.get("dev_deg"), vs.get("why")))
-if dk:
+if dk and dk.get("follow"):
+    print("跟随: 最后位置指令 %s  设定间距 %.2fm  已结束 %s" % (dk["S"], dk["d"], dk["done"]))
+elif dk:
     print("停靠: S=%s 距离 %.2fm 方向按%s  误差 中位 %s / 最大 %s cm  aim 抖动 %s  done=%s ok=%s  遥测 mode=%s"
           % (dk.get("S"), dk.get("d"), dk.get("dir_src"), dk.get("err_cm"), dk.get("err_max_cm"),
              dk.get("aim_sd_cm"), dk.get("done"), dk.get("ok"), telem[-1].get("mode")))

@@ -106,6 +106,9 @@ GATE_ALLOW_SIM_DRIVE = False   # False = /gate/status 里 sim=true 的帧不许�
 GATE_DOCK_D_STOP     = 0.0     # m，停靠点离目标多远 (水平; 沿法向, 没有法向沿视线)。0 = 自动 GATE_DOCK_D_AUTO
 GATE_DOCK_D_AUTO     = 3.0     # m，停靠距离不填时用这个。2026-11-06 以前是 max(3.0, D_ALIGN_MIN) —— 借了冲刺的参数
 GATE_DOCK_HOLD_S     = 20.0    # s，在停靠点悬停多久 (期间每拍照常写 gate.csv)
+GATE_DOCK_FOLLOW     = False   # 仅跟踪类目标停靠后启用，初始方向不变，保持相对位置
+GATE_DOCK_FOLLOW_V   = 0.30    # m/s，跟随位置指令的三维速度上限
+GATE_DOCK_FOLLOW_LOSS_S = 2.0  # s，失去连续可信双目观测，先定点，再退出
 # 上下扫描 (2026-11-05, 档案 vscan): 停靠点到位后先降 dz、再升到 +dz、回停靠点 —— 只改高度, 不横移。
 #   给感知换视角: 红点的椭圆法向单个视角有两个解分不开, 视线变 ≥ 10° 才能定 (3 m 处 ±0.3 m ≈ 11°)。
 #   高度夹在手动段高度带 [TELEOP_DZ_MIN, TELEOP_DZ_MAX] (相对起飞点) 里

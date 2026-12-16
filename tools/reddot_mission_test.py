@@ -1,7 +1,7 @@
 """20 cm 红点回归。只用 ROS 桩和临时档案，不依赖相机或飞行日志。
 
 python3 tools/reddot_mission_test.py --quick        # 搜索、确认、锁定条件
-python3 tools/reddot_mission_test.py                # 另跑五个实时闭环，含停靠后 J 激光降落
+python3 tools/reddot_mission_test.py                # 另跑七个实时闭环，含 J 激光降落与移动红点
 python3 tools/reddot_mission_test.py --quick --photo <原始jpg>
 """
 import argparse
@@ -27,6 +27,7 @@ from patrol_live_test import _FakeCtx, _StepClock
 from vb09.flight import config as C
 from vb09.flight.height_policy import Estimate
 from vb09.flight.steps import patrol
+from vb09.flight.steps.dock import Hold, _follow_sample
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.steps.track import Refine, CommitTrack, _lock_from
 from vb09.flight.target_in import GateInput
@@ -39,7 +40,7 @@ from vb09.perception.reddot.wire import frame_from_msg, frame_to_msg
 from vision_bridge import make_T_BC
 
 SCENARIOS = ('patrol_dot20_loss', 'patrol_dot20_dock', 'patrol_dot20_dash', 'patrol_dot20_side_dash',
-             'patrol_dot20_dock_height')
+             'patrol_dot20_dock_height', 'patrol_dot20_follow', 'patrol_dot20_follow_loss')
 
 
 class Search(unittest.TestCase):
@@ -222,6 +223,103 @@ class Review(unittest.TestCase):
                     self.assertAlmostEqual(clock.t - started, patrol.REVIEW_TIMEOUT_S, delta=.1)
 
 
+class Follow(unittest.TestCase):
+    def setUp(self):
+        self.clock = _StepClock(dt=.05)
+        for patcher in (patch.object(rospy.Time, 'now', side_effect=self.clock.now),
+                        patch.object(F, "tele", SimpleNamespace(pose=SimpleNamespace(pose=SimpleNamespace(
+                            position=SimpleNamespace(x=0., y=0., z=1.5))))),
+                        patch.multiple(C, create=True, TARGET_KIND='reddot', GATE_DOCK_FOLLOW=True, GATE_DOCK_HOLD_S=1.,
+                                       GATE_DOCK_D=3., GATE_XY_MAX=10., GATE_Z_MIN_DZ=.8, GATE_Z_MAX_DZ=2.2)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.ctx = ctx = _FakeCtx((0., 0., 0.), self.clock, None)
+        ctx.pos = lambda: (0., 0., 1.5)
+        ctx.fail = Mock(side_effect=StepFail("退出跟随"))
+        ctx.yaw_step, ctx.again = Mock(), Mock()
+        ctx.gate_in = GateInput()
+        ctx.gate_in.send_select = Mock(return_value=20)
+        ctx.track = dict(sel=dict(trk_id=7, seq=19))
+        self.lock = _lock_from(dict(c=(3., 0., 1.5), aim=(3., 0., 1.5), sel=ctx.track['sel']), 'reddot')
+        self.lock['locked'] = True
+        self.lock.d_in = (1., 0., 0.)
+
+    def send(self, **kw):
+        st = dict(t=self.clock.t - .2, target=(3.1, .15, 1.6), pose='ok', src='dot_fused', published=True,
+                  sd_cm=[4., 3., 3.], trk_id=7, age_ms=0, stage='follow',
+                  sel=dict(mode='follow', state='bound', trk_id=7, seq=20))
+        st.update(kw)
+        self.ctx.gate_in.on_status(SimpleNamespace(data=json.dumps(st)))
+
+    def test_only_same_fresh_stereo_measurement(self):
+        self.send()
+        self.assertTrue(_follow_sample(self.ctx, self.lock, 20, self.clock.t)[0])
+        for change in (dict(trk_id=8), dict(sel=dict(mode='follow', state='bound', trk_id=7, seq=21)),
+                       dict(stage='coast'), dict(age_ms=10), dict(src='dot_size'), dict(published=False),
+                       dict(ver_bad=True), dict(sd_cm=[18., 1., 1.]), dict(pose='bad')):
+            self.clock.step()
+            self.send(**change)
+            self.assertIsNone(_follow_sample(self.ctx, self.lock, 20, self.clock.t)[0], change)
+        self.clock.t += .9
+        self.send(t=self.clock.t - .8)
+        self.assertIsNone(_follow_sample(self.ctx, self.lock, 20, self.clock.t)[0])
+
+    def test_three_distinct_frames_and_limited_motion(self):
+        def tick():
+            self.clock.step()
+            if len(self.ctx.holds) % 2:
+                self.send()
+            return self.clock.dt
+        self.ctx.tick = tick
+        Hold().run(self.ctx, self.lock)
+        points = np.array(self.ctx.holds)
+        np.testing.assert_allclose(points[:5], np.tile(self.ctx.pos(), (5, 1)))
+        self.assertTrue(np.all(points[-1] > self.ctx.pos()))
+        self.assertLessEqual(np.linalg.norm(np.diff(points, axis=0), axis=1).max(), .015001)
+        self.ctx.yaw_step.assert_called()
+        self.assertEqual(self.ctx.gate_in.send_select.call_args.args[0], {'mode': 'none'})
+
+    def test_replay_jump_fence_and_manual_exit(self):
+        for case in ('replay', 'jump', 'fence', 'operator'):
+            with self.subTest(case=case):
+                self.ctx.holds.clear()
+                def tick():
+                    self.clock.step()
+                    if case == 'operator':
+                        raise StepBack('M')
+                    if case != 'replay' or len(self.ctx.holds) == 1:
+                        self.send(target=(3., .65 if case == 'jump' else .15, 1.5))
+                    return self.clock.dt
+                self.ctx.tick = tick
+                with patch.object(C, 'GATE_XY_MAX', .04 if case == 'fence' else 10.):
+                    with self.assertRaises(StepBack if case == 'operator' else StepFail):
+                        Hold().run(self.ctx, self.lock)
+                self.assertTrue(all(p == self.ctx.pos() for p in self.ctx.holds))
+                self.assertEqual(self.ctx.gate_in.send_select.call_args.args[0], {'mode': 'none'})
+
+    def test_locator_rejects_other_selection_ambiguity_and_reset(self):
+        rig = StereoRig.from_file(str(ROOT / 'stereo_calib.yaml'), (1920, 1080), .5)
+        loc = DotLocator(DotConfig(), rig.f, rig.R1)
+        det = DotDetectorCore(rig, loc.cfg)
+        pose = make_T_BC(0., 0., 0., (0., 0., 0.))
+        def frame(t, ys):
+            pair = render(rig, pose, [disk(np.array([3., y, 0.]), -direction(0)) for y in ys])
+            return loc.update(det.process(*pair, t), pose, t)
+        for i in range(10):
+            frame(i * .1, [0.])
+        tid = loc.tracks[0].id
+        loc.select(dict(mode='track', trk_id=tid, seq=19))
+        loc.select(dict(mode='follow', trk_id=tid, seq=20, from_seq=18))
+        self.assertEqual(loc.sel['mode'], 'track')
+        loc.select(dict(mode='follow', trk_id=tid, seq=20, from_seq=19))
+        self.assertFalse(frame(1., [-.14, .14]).target.valid)
+        self.assertFalse(frame(1.1, [.8]).target.valid)
+        self.assertEqual(frame(1.2, [.03]).stage, 'follow')
+        loc.reset()
+        self.assertIsNone(loc.sel)
+        self.assertNotEqual(frame(1.3, [.03]).stage, 'follow')
+
+
 class Launch(unittest.TestCase):
     """真 GateInput 与判定器，假时钟、位姿及按键。只运行到 Commit 返回。"""
     def setUp(self):
@@ -383,7 +481,7 @@ def run_scenario(scenario):
     except subprocess.TimeoutExpired as exc:
         print(scenario, '超时', (exc.stdout or b'').decode('utf8', 'replace')[-2000:])
         return False
-    if (p.returncode or 'Traceback' in p.stdout or '[stub] callback error' in p.stdout
+    if (p.returncode or 'Traceback' in p.stdout or '[stub] callback error' in p.stdout or '遥测/日志出错' in p.stdout
             or '20cm 确认' not in p.stdout or '巡逻结果' not in p.stdout):
         print(p.stdout)
         return False

@@ -628,7 +628,11 @@ function renderGate(t, G) {
     const sd = Array.isArray(dk.aim_sd_cm) ? dk.aim_sd_cm : null;
     const eOk = nz(dk.err_cm) && dk.err_cm < 20, aOk = sd && Math.max(sd[0], sd[1]) < 3;
     parts.push(`<span class="info">停靠 <b>${fx(dk.d, 1)}</b> m (按${esc(dk.dir_src || "?")})</span>`);
-    if (nz(dk.err_cm)) parts.push(`<span class="${!dk.done ? "" : eOk ? "ok" : "bad"}">离停靠点 <b>${fx(dk.err_cm, 1)}</b>` +
+    if (dk.follow) {
+      const state = dk.done ? "跟随已结束" : dk.following ? "跟随中" : "定点等待";
+      parts.push(`<span class="${dk.following ? "info" : "warn"}">${state}</span>`);
+      if (dk.following) parts.push(`<span>水平距离 <b>${fx(dk.distance, 2)}</b> m · 相对误差 <b>${fx(dk.err_cm, 1)}</b> cm</span>`);
+    } else if (nz(dk.err_cm)) parts.push(`<span class="${!dk.done ? "" : eOk ? "ok" : "bad"}">离停靠点 <b>${fx(dk.err_cm, 1)}</b>` +
                                   (nz(dk.err_max_cm) ? ` / 最大 ${fx(dk.err_max_cm, 1)}` : "") + " cm</span>");
     if (sd) parts.push(`<span class="${!dk.done ? "" : aOk ? "ok" : "bad"}">aim 抖动 h <b>${fx(sd[0], 1)}</b> / v <b>${fx(sd[1], 1)}</b> cm (${sd[2]} 帧)</span>`);
   }
