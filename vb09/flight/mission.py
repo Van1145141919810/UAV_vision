@@ -32,6 +32,10 @@ from vb09.profile.patrol import live_route
 GateStop, GateBack = StepFail, StepBack
 
 
+class _ManualLanding(Exception):
+    """手动段正常结束，交给主序列下降。不可设置或清除故障 LAND 标志。"""
+
+
 def _l3(v):
     return [_f(x) for x in v] if v is not None else None
 
@@ -246,7 +250,11 @@ class MissionCtx:
             if eof:
                 request_land("gate stdin EOF (SSH 断连?)")
             if 'l' in flags:
-                request_land("gate L 键")
+                request_land("gate L 键", direct=True)
+            elif ('j' in flags and not dash and allow_back and self.seg == "manual"
+                  and not stop_requested() and F.takeover[0] is None
+                  and (F.height is None or not F.height.decision().blocks_mission)):
+                raise _ManualLanding()
             self.flags, self.move, self.nkeys = flags, move, nk
         else:
             self.flags, self.move, self.nkeys = set(), None, 0
@@ -433,7 +441,7 @@ class MissionCtx:
         start_label = (f"恢复原巡逻（继续前往 {paused_wp}）" if has_paused_patrol
                        else "在 A 点悬停后开始巡逻" if self.patrol
                        else f"开始{mode_label}模式")
-        prompt = (f"巡逻已暂停于 {paused_wp}，T 恢复 / N 切{mode_label} / C 取消 / L 降落" if has_paused_patrol
+        prompt = (f"巡逻已暂停于 {paused_wp}，T 恢复 / N 切{mode_label} / C 取消 / J 正常降落 / L 紧急降落" if has_paused_patrol
                   else f"在 A 点悬停后按 T 开始巡逻，或按 N 直接进入{mode_label}" if self.patrol
                   else "按 T 开始找环/规划")
         self.set_seg("manual", why or prompt)
@@ -457,15 +465,17 @@ class MissionCtx:
             return "start"
         if why:
             rospy.logwarn(f"[gate] ── 手动段: {why}")
+        landing_mode = F.height.config.agl_landing if F.height is not None else "局部 Z"
+        landing_keys = f"J = 正常降落（{landing_mode}） | L = 请求 PX4 紧急降落 | X = 停桨"
         if has_paused_patrol:
             rospy.logwarn(f"[gate] ★ 手动段（巡逻已暂停于 {paused_wp}）: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
-                          f"T = 恢复原巡逻 | N = 结束巡逻进入{mode_label} | C = 取消巡逻进度 | L = 原地降落 | X = 停桨")
+                          f"T = 恢复原巡逻 | N = 结束巡逻进入{mode_label} | C = 取消巡逻进度 | {landing_keys}")
         elif self.patrol:
             rospy.logwarn(f"[gate] ★ 手动段: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
-                          f"T = {start_label} | N = 跳过巡逻进入{mode_label} | L = 原地降落 | X = 停桨")
+                          f"T = {start_label} | N = 跳过巡逻进入{mode_label} | {landing_keys}")
         else:
             rospy.logwarn(f"[gate] ★ 手动段: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
-                          f"T = 开始找环规划 | C = 清除选点 | L = 原地降落 | X = 停桨")
+                          f"T = 开始找环规划 | C = 清除选点 | {landing_keys}")
         if self.patrol and self.n_try == 0 and not why and not has_paused_patrol:
             tx, ty, tz = self.origin[0], self.origin[1], self.z_hold
         else:
@@ -498,12 +508,12 @@ class MissionCtx:
                     telem_put("patrol", {"state": "cancelled", "reason": "操作员取消原巡逻进度",
                                          "next_mode": C.MISSION_MODE})
                     rospy.logwarn(f"[gate] ★ C → 已取消原巡逻进度并清除旧授权。"
-                                  f"可按 N 直接进入{mode_label}、回 A 后按 T 重新巡逻，或按 L 原地降落。")
+                                  f"可按 N 直接进入{mode_label}、回 A 后按 T 重新巡逻，或按 J 正常降落。")
                 elif not self.patrol and getattr(F.gate_in, "tracked", False):
                     self.clear_pending_auth(clear_selection=True, why="手动清除旧选点")
                     self.set_mission_state("cancelled", stage=C.MISSION_MODE, pending="start_or_land",
                                            reason="操作员清除当前目标选点")
-                    rospy.logwarn("[gate] ★ C → 已清除当前目标选点，重新选点后按 T 或按 L 原地降落。")
+                    rospy.logwarn("[gate] ★ C → 已清除当前目标选点，重新选点后按 T 或按 J 正常降落。")
             if self.nkeys > 0:
                 t_key = now
             self.manual_select()
@@ -665,7 +675,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
       FATAL (X 键 / 倾角 / 断链) 照常抛 RuntimeError 给 main 的 cleanup。
     巡逻模式: 先在 run.patrol=True 阶段执行 patrol_step; 终端确认红点后移交 (run.patrol=False),
       重锚悬停点与后方空间参考点, 无缝进入当前模式对应的 steps (停靠 / 冲刺 / 影子)。
-      巡逻中途按 M / 方向键暂停或离地保护恢复回手动段后，可按 T 恢复原巡逻、N 切换进入后续模式、C 取消进度或 L 原地降落。
+      巡逻中途按 M / 方向键暂停或离地保护恢复回手动段后，可按 T 恢复原巡逻、N 切换进入后续模式、C 取消进度或 J 正常降落。
     """
     set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
     run = MissionCtx(z_hold, patrol=patrol_step is not None)
@@ -675,7 +685,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
         F.site_report["patrol_handed_off"] = False
     if sys.stdin.isatty():
         try:
-            run.keys = KeyReader()
+            run.keys = KeyReader(preserve_pending=True)
             run.keys.__enter__()
         except Exception as e:
             rospy.logwarn(f"[gate] 键盘不可用 ({e})")
@@ -683,10 +693,10 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
     if patrol_step is not None:
         mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
         rospy.loginfo(f"[巡逻] T 开始/恢复巡逻，N 直接进入{mode_label}模式，C 取消暂停进度。"
-                      f"发现红点后输入 yes 结束巡逻并进入{mode_label}模式，或 no 继续巡逻。M 暂停回手动，L 原地降落。")
+                      f"等待红点确认时输入 y 进入{mode_label}模式，或 n 继续巡逻，均需回车。M 暂停回手动，L 请求 PX4 紧急降落。")
     else:
         rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或方向键 = 回手动段 | "
-                  "G = 确认冲刺 | L = 降落 | X = 停桨")
+                  "G = 确认冲刺 | J = 手动段正常降落 | L = 请求 PX4 紧急降落（冲刺中延后） | X = 停桨")
     can_retry = run.keys is not None and C.GATE_ABORT_TO_MANUAL
     manual_on = patrol_step is not None or C.GATE_MANUAL_START
     patrol_vel = None if patrol is None else max(C.GATE_PRE_VEL_LIM, C.VEL_ENVELOPE_RATIO * patrol["speed_mps"])
@@ -751,6 +761,19 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                     continue
                 run.set_mission_state("completed", stage=C.MISSION_MODE, reason=run.outcome or "completed")
                 break
+            except _ManualLanding:
+                # 不走重试、任务收尾等待或故障 LAND。就地消除手动速度前馈，
+                # runner 在进入 descend 前仍会检查急停、接管和异步 LAND。
+                p = run.pos()
+                run.yaw_sp = F.tele.yaw_measured()
+                run.hold(p)
+                reason = "手动段 J 结束任务，按档案正常降落"
+                run.set_mission_state("cancelled" if run.patrol or not run.outcome else "completed",
+                                      reason=reason)
+                if run.patrol:
+                    telem_put("patrol", {"state": "cancelled", "reason": reason})
+                rospy.loginfo(f"[gate] {reason}")
+                return p[0], p[1], p[2], run.yaw_sp
             except RestartMission:
                 run._manual_paused = True
                 run.clear_pending_auth(clear_selection=not run.patrol, why="离地保护恢复清除旧授权")
@@ -774,7 +797,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                         rospy.logwarn(f"[gate] {e.args[0]} —— 暂停并回手动段")
                         why_manual = "操作员暂停并回手动段"
                     else:
-                        rospy.logerr(f"[gate] 这一次放弃: {e.args[0]} —— 回手动段 (T 重来 / L 降落)")
+                        rospy.logerr(f"[gate] 这一次放弃: {e.args[0]} —— 回手动段 (T 重来 / J 正常降落 / L 紧急降落)")
                         why_manual = f"上一次放弃: {e.args[0]}"
                     run.last_why = str(e.args[0])
                     run.outcome = ""
@@ -793,7 +816,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                         payload["summary"] = patrol_step.summary()
                     telem_put("patrol", payload)
                 run.set_seg("abort", str(e.args[0]))
-                landing = "停止巡逻并请求 PX4 降落" if run.patrol else "原地悬停后降落"
+                landing = "请求 PX4 紧急降落" if F.direct_land.is_set() else "请求就地降落"
                 rospy.logerr(f"[gate] 放弃: {e.args[0]} —— {landing}")
                 if F.takeover[0] is None:
                     if run.patrol and F.land_flag.is_set():

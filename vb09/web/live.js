@@ -147,11 +147,25 @@ $("#c-sw").addEventListener("click", gotoCfg);
 function landingSummary(t) {
   if (!t) return "";
   let stage;
-  if (t.phase === "descend") stage = "遥测阶段：下降";
-  else if (t.phase === "auto_land") stage = "遥测阶段：自动降落";
+  if (t.phase === "descend") {
+    stage = "遥测阶段：下降";
+    const hp = t.height_protection, sample = hp?.latest;
+    if (t.land || hp?.handoff || sample?.decision?.state === "land_handoff") {
+      stage += " · 正在交接 PX4";
+    } else {
+      if (sample?.phase === "descend" && ["laser_landing", "land_settling"].includes(sample.decision?.state))
+        stage += " · 激光辅助降落中";
+      stage += " · 按 L 请求 PX4 紧急降落";
+    }
+  } else if (t.phase === "auto_land") stage = "遥测阶段：自动降落";
   else if (t.phase === "cleanup") stage = "脚本结束阶段";
+  else if (t.land && t.phase === "gate" && t.gate?.land_deferred)
+    stage = "已收到降落请求，冲刺或制动结束后才交接 PX4";
   else if (t.land) stage = "已请求降落，尚未确认进入降落阶段";
   else return "";
+  if (t.landing_handoff === "requested") stage += " · 等待 PX4 确认";
+  if (t.landing_handoff === "confirmed") stage += " · PX4 已确认 AUTO.LAND";
+  if (t.landing_handoff === "unconfirmed") stage += " · PX4 接管未确认，请飞手核对";
   const reason = typeof t.land_reason === "string" ? t.land_reason.trim() : "";
   return stage + " · 落地状态未核实" +
     (reason ? " · 上报原因：" + reason : t.land ? " · 未上报请求原因" : "");
@@ -166,7 +180,10 @@ function updateHint(t) {
   else if (t && t.abort) { cls = "bad"; txt = "★ FATAL 停桨：" + (t.abort_reason || ""); }
   else if (t && t.takeover) { cls = "warn";
     txt = `★ 控制权被接管（飞控模式 ${t.takeover}）—— 脚本不切模式、不停桨，等飞机落地上锁。只有 X 还有效`; }
-  else if (landing) { cls = t.land ? "warn" : "info"; txt = landing; }
+  else if (landing) {
+    cls = t.landing_handoff === "unconfirmed" ? "bad" : t.land ? "warn" : "info";
+    txt = landing;
+  }
   else if (!t) {
     cls = "warn";
     const elapsed = S?.telemetry_age;
@@ -178,20 +195,27 @@ function updateHint(t) {
     const g = t.gate || {}, cm = g.commit || {}, seg = g.seg;
     const ms = t.mission || {}, pt = t.patrol || {};
     const segTxt = SEG[seg] || seg || PHASE[t.phase] || t.phase;
-    if (cm.passed || (cm.abort_ok === false)) {
+    const ref = t.height_protection?.config?.agl_landing;
+    const landKey = `J 正常降落${ref ? "（" + ref + "）" : ""} · L 请求 PX4 紧急降落`;
+    if (seg === "dash" || seg === "brake") {
       cls = "warn";
-      txt = `穿环 · ${segTxt} · ★ 已过提交点: 不再中止, 只剩 X 停桨` +
+      txt = `穿环 · ${segTxt} · L 仅记录降落请求，冲刺或制动结束后才交接 PX4 · X 停桨`;
+    } else if (seg !== "manual" && (cm.passed || cm.abort_ok === false)) {
+      cls = "warn";
+      txt = `穿环 · ${segTxt} · ★ 已过提交点，L 请求降落，X 停桨` +
             (t.shadow ? "（影子模式: 指令不下发）" : "");
     } else if (pt.state === "patrol_review") {
       cls = "warn";
       const defTxt = pt.default_track_id != null ? `（默认轨迹 ${pt.default_track_id}）` : "";
-      txt = `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 yes 结束巡逻进入后续模式 / no 继续巡逻`;
+      txt = pt.recovering
+        ? `巡逻 · 航点 ${pt.waypoint_id || "?"} 观测过期，本次确认已作废，等待新命中后重新确认`
+        : `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 y 确认 / y <轨迹ID> 指定 / n 继续巡逻，均需回车`;
     } else if (seg === "manual" && ms.state === "paused" && ms.stage === "patrol") {
       cls = "warn";
-      txt = `巡逻已暂停${ms.paused_waypoint ? `（航点 ${ms.paused_waypoint}）` : ""} · 手动接管 —— 飞行终端 T = 恢复原巡逻 · N = 结束巡逻进入后续模式 · C = 取消进度 · L = 原地降落`;
+      txt = `巡逻已暂停${ms.paused_waypoint ? `（航点 ${ms.paused_waypoint}）` : ""} · 手动接管 —— 飞行终端 T = 恢复原巡逻 · N = 结束巡逻进入后续模式 · C = 取消进度 · ${landKey}`;
     } else if (seg === "manual" && ms.state === "cancelled") {
       cls = "warn";
-      txt = `任务已取消（旧授权已清除） · 手动悬停 —— 飞行终端按 N 切后续模式 / T 重新开始 / L 原地降落`;
+      txt = `任务已取消（旧授权已清除） · 手动悬停 —— 飞行终端按 N 切后续模式 / T 重新开始 / ${landKey}`;
     } else if (seg === "manual") {
       // ★2026-10-21 上一次为什么放弃 (比如"按设定 2.5 m/s 不可行 … 最高能冲 2.2") 直接写在提示行
       const pr = g.pre;
@@ -201,25 +225,26 @@ function updateHint(t) {
         txt = `穿环 · 手动段 · 按 ${fx(pr.v_set, 1)} m/s 放不下：${pr.why || "?"}` +
               (nz(pr.v_room) ? ` · 最高 ${fx(pr.v_room, 1)} m/s` : "") +
               (nz(pr.xy_need) ? ` · 满速要 xy_radius ≥ ${fx(pr.xy_need, 1)}` : "") + "   ·   挪位置 / 改档案，或照样按 T";
-      } else if (g.why) { cls = "warn"; txt = "穿环 · 手动段 · 上一次放弃：" + g.why + "   ·   改好后按 T 再来 / L = 降落"; }
+      } else if (g.why) { cls = "warn"; txt = "穿环 · 手动段 · 上一次放弃：" + g.why + "   ·   改好后按 T 再来"; }
       else { cls = pr ? "ok" : "info";
              txt = (pr ? `穿环 · 手动段 · 按 ${fx(pr.v_set, 1)} m/s ✓ 放得下 —— ` : "穿环 · 手动段 —— ") +
-                   "飞行终端 WASD / RF / QE 挪飞机, 到位后按 T 开始找环规划   ·   L = 降落   X = 停桨"; }
+                   "飞行终端 WASD / RF / QE 挪飞机, 到位后按 T 开始找环规划   ·   X = 停桨"; }
+      txt += " · " + landKey;
     } else if (seg === "wait") {
-      cls = "info"; txt = "穿环 · 等待环识别收敛 —— 看「穿环」卡片的识别阶段和 σ   ·   M = 回手动   L = 降落   X = 停桨";
+      cls = "info"; txt = "穿环 · 等待环识别收敛 —— 看「穿环」卡片的识别阶段和 σ   ·   M = 回手动   L = 请求 PX4 紧急降落   X = 停桨";
     } else if (seg === "abort") {
       cls = "warn"; txt = "穿环 · 已放弃，原地悬停后降落 —— 原因在飞行终端 / 事件流";
     } else if (seg === "commit") {
       cls = (g.plan || {}).slow ? "bad" : "warn";
       const pl = g.plan || {};
       if (pl.need_confirm) txt = `穿环 · ★ 降速：计划 ${fx(pl.v, 1)} m/s（设定 ${fx(pl.v_set, 1)}，${pl.slow_why || "场地限速"}）—— ` +
-          `接受就在飞行终端按 Y 冲刺（G 不算）   ·   不接受按 M 回手动段   L = 降落   X = 停桨`;
-      else txt = `穿环 · 已锁定，等确认（${gateSpeedTxt(t.gate || {}, gateCfg() || {})}）—— ★ 在飞行终端按 G 冲刺（之后不能中止）   ·   M = 不冲了，回手动   L = 降落   X = 停桨` +
+          `接受就在飞行终端按 Y 冲刺（G 不算）   ·   不接受按 M 回手动段   L = 请求 PX4 紧急降落   X = 停桨`;
+      else txt = `穿环 · 已锁定，等确认（${gateSpeedTxt(t.gate || {}, gateCfg() || {})}）—— ★ 在飞行终端按 G 冲刺（之后不能中止）   ·   M = 不冲了，回手动   L = 请求 PX4 紧急降落   X = 停桨` +
             (t.shadow ? "（影子模式）" : "");
     } else {
       cls = t.shadow ? "info" : "ok";
       txt = `穿环 · ${segTxt}` + (nz(cm.d) ? `（距环 ${fx(cm.d, 1)} m 处提交）` : "") +
-            (t.shadow ? " · 影子模式: 指令只计算不下发" : "") + "   ·   M = 回手动   L = 降落   X = 停桨";
+            (t.shadow ? " · 影子模式: 指令只计算不下发" : "") + "   ·   M = 回手动   L = 请求 PX4 紧急降落   X = 停桨";
     }
   } else if (t.phase === "preflight" && t.gate && t.gate.pre && !t.gate.pre.ok_full) {
     // ★2026-10-21 起飞前用地面看到的环先规划: 放不下设定速度 → 飞行终端在等 c / 退出

@@ -34,5 +34,5 @@ class Shadow(Step):
             ctx.hold(hp)
             ctx.tick()
         ctx.outcome = "shadow"
-        ctx.again("影子模式做完了 (计划在网页上) —— 换个位置 T 再来, 或 L 降落")
+        ctx.again("影子模式做完了 (计划在网页上) —— 换个位置 T 再来, 或 J 正常降落 / L 紧急降落")
         return lock

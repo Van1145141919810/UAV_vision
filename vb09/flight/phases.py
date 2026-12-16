@@ -34,7 +34,7 @@ def _safety_keys(tag):
     keys = None
     if sys.stdin.isatty():
         try:
-            keys = KeyReader()
+            keys = KeyReader(preserve_pending=tag in ("descend", "laser_descend", "auto_land"))
             keys.__enter__()
         except Exception as e:
             rospy.logwarn(f"[keys] {tag} 阶段安全键读取器创建失败 (X/L 不可用): {e}")
@@ -51,13 +51,16 @@ def _poll_safety_keys(keys, tag, allow_land=True):
     轮询一次安全键。返回 (keys_next, hit):
       · X   → request_abort (立即停桨)
       · EOF → request_land (allow_land=True 时触发降落)，同时返回 keys_next=None 避免重复读已关闭的 stdin
-      · L   → allow_land=True 时 request_land；已在降落流程中则仅提示
+      · L   → allow_land=True 时 request_land；已在 AUTO.LAND 交接或等待落地时忽略连发
     """
     if keys is None:
         return None, False
     try:
         _, flags, eof, _ = keys.poll()
     except Exception:
+        if tag in ("descend", "laser_descend"):
+            request_land(f"{tag} 终端读取失败")
+            return None, True
         return keys, False
     if 'x' in flags:
         rospy.logerr(f"[keys] ★ {tag} 阶段收到 X — 立即停桨")
@@ -66,17 +69,16 @@ def _poll_safety_keys(keys, tag, allow_land=True):
     if eof:
         if allow_land:
             rospy.logerr(f"[keys] ★ {tag} 阶段 stdin EOF (SSH 断连?) — 请求降落")
-            request_land(f"{tag} stdin EOF")
+            request_land(f"{tag} stdin EOF", direct="l" in flags)
             return None, True
         rospy.logwarn(f"[keys] {tag} 阶段 stdin EOF (SSH 断连?) — 已在降落流程中")
         request_land(f"{tag} stdin EOF")
         return None, False
     if 'l' in flags:
         if allow_land:
-            rospy.logwarn(f"[keys] ★ {tag} 阶段收到 L — 请求降落")
-            request_land(f"{tag} L 键")
+            rospy.logwarn(f"[keys] ★ {tag} 阶段收到 L — 请求 PX4 紧急降落")
+            request_land(f"{tag} L 键", direct=True)
             return keys, True
-        rospy.loginfo(f"[keys] {tag} 阶段收到 L — 已在降落流程中 (紧急停桨请按 X)")
     return keys, False
 
 
@@ -253,15 +255,18 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
 
     with _safety_keys("descend") as keys:
         while rospy.Time.now() < t_end:
-            keys, _ = _poll_safety_keys(keys, "descend", allow_land=False)
+            keys, _ = _poll_safety_keys(keys, "descend", allow_land=True)
             check_abort()
             if F.takeover[0] is not None:
                 rospy.logwarn("[descend] 控制权被接管 — 停止下降, 不再切 AUTO.LAND")
                 return
             if F.height is not None:
                 F.height.decision()
-            if managed and F.land_flag.is_set():
-                F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
+            if F.direct_land.is_set() or (managed and F.land_flag.is_set()):
+                if managed:
+                    F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
+                else:
+                    F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                 rospy.logwarn("[descend] LAND 请求，转入飞控降落")
                 return
             now = rospy.Time.now()
@@ -289,11 +294,15 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
 
 def laser_descend():
     rospy.loginfo(f"[descend] 激光辅助下降 (交接净空 {F.height.config.agl_land_handoff_m:.2f}m, "
-                  f"限速 {F.height.config.agl_vz_max:.2f}m/s, timeout={C.DESCEND_TIMEOUT:.0f}s)")
+                  f"限速 {F.height.config.agl_vz_max:.2f}m/s, timeout={C.DESCEND_TIMEOUT:.0f}s)，"
+                  "按 L 立即请求 PX4 接管")
     end = time.monotonic() + C.DESCEND_TIMEOUT
     t_log = time.monotonic()
     rate = rospy.Rate(C.PHASE_LOOP_HZ)
     with _safety_keys("laser_descend") as keys:
+        # 手动 J 必定来自可用的终端。若换阶段时 SSH 已断，不得继续无人监听的辅助下降。
+        if keys is None and F.sub_mode_ref[0] == "manual":
+            request_land("手动降落切换阶段时终端已断开")
         while time.monotonic() < end:
             keys, _ = _poll_safety_keys(keys, "laser_descend", allow_land=True)
             check_abort()
@@ -301,7 +310,7 @@ def laser_descend():
                 return
             decision = F.height.decision()
             if F.land_flag.is_set() or decision.state == "land_handoff":
-                F.height.hold_for_handoff(F.land_reason[0] or "near_ground")
+                F.height.hold_for_handoff(F.land_reason[0] or decision.reason)
                 rospy.loginfo(f"[descend] 激光降落交接 ({F.land_reason[0] or decision.reason})")
                 return
             if time.monotonic() - t_log >= 0.3:
@@ -324,7 +333,9 @@ def confirm_auto_land(set_mode, *, poll_keys=None):
         F.landing_handoff[0] = result
         if F.height is not None and F.height.config.active:
             F.height.handoff_result(result)
-        if result == "unconfirmed":
+        if result == "confirmed":
+            rospy.loginfo("[auto_land] 飞控已确认 AUTO.LAND，触地上锁待核实")
+        elif result == "unconfirmed":
             rospy.logerr("[auto_land] PX4 接管未确认")
         return result == "confirmed"
 

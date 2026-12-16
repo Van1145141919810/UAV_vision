@@ -55,6 +55,7 @@ D_SIDE               = 2.0     # m，环心 → 两侧障碍 (小的那边)
 GATE_STATUS_TOPIC    = "/gate/status"
 CAM_STATUS_TOPIC     = "/vision_bridge/cam"
 GATE_STATUS_MAX_AGE  = 0.50    # s，收到后多久算旧 (按本机收到时刻)
+PATROL_REVIEW_RECOVERY_S = 2.0  # yes 过期后原朝向等新命中的上限，计入本次确认总时限
 GATE_STATUS_STALE_S  = 0.30    # s，预检: 最新一条 /gate/status 收到至今超过它 → 警告 (地面检测停了?)
 GATE_PREFLIGHT_TARGET_AGE_MS = 1000.0  # ms，预检: 桥里的环估计 age_ms 超过它 = 旧状态, 拒绝起飞
 GATE_CAP_MAX_AGE     = 1.20    # s，拍摄时刻 t_cap 到现在最多多久 (链路飞行中可到 0.8s)

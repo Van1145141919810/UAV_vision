@@ -8,6 +8,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
   SetpointState  三种发布模式 (速度 / 定高 / 轨迹) 和 PositionTarget 组包
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
+import errno
 import math
 import os
 import sys
@@ -458,27 +459,33 @@ class KeyReader:
        和 30Hz 控制环基本持平; 每轮只读 1 字节的话一次调度打嗝就开始积压,
        松开 W 之后飞机还会按 W 飞几秒, dead-man 也永远不触发。
 
-    2) SSH 断连后 read(1) 返回**空串**而不是抛异常 → 识别为 EOF, 调用方立即降落。
-       RC 的 SWC/SWD 是坏的, 键盘是唯一的人工急停通道。
+    2) SSH 断连后 read(1) 返回**空串**而不是抛异常 → 识别为 EOF，调用方请求降落。
     """
 
     MOVE_KEYS = ('w', 's', 'a', 'd', 'r', 'f', 'q', 'e', ' ')
+    REVIEW_LINE_MAX = 16
 
-    def __init__(self):
+    def __init__(self, *, preserve_pending=False):
         import termios
         import tty
         import select
         self._termios = termios
         self._tty = tty
         self._select = select
+        self._preserve_pending = preserve_pending
         self.fd = sys.stdin.fileno()
         self._old = None
         self._review_line = None
         self._esc_state = 0
+        self._pending_controls = set()
 
     def __enter__(self):
         self._old = self._termios.tcgetattr(self.fd)
-        self._tty.setcbreak(self.fd)
+        if self._preserve_pending:
+            # 飞行中换阶段时保留刚到达的 L / X，丢弃旧的移动和授权键。
+            self._tty.setcbreak(self.fd, self._termios.TCSANOW)
+        else:
+            self._tty.setcbreak(self.fd)
         self.drain()
         return self
 
@@ -490,15 +497,22 @@ class KeyReader:
         return False
 
     def drain(self):
-        while self._select.select([self.fd], [], [], 0.0)[0]:
-            try:
-                if not os.read(self.fd, 1):
-                    return
-            except Exception:
-                return
+        # 手动恢复也会清空旧的授权和移动键，不能同时丢掉紧急请求。
+        while True:
+            _, flags, _, n = self.poll()
+            self._pending_controls = flags & {"x", "l"} if self._preserve_pending else set()
+            if n <= 256:
+                break
 
     def begin_review(self):
-        self.drain()
+        # 提示前积压的整行和半行都不能授权。安全键留到下一次任务轮询处理。
+        self._review_line = ""
+        self._esc_state = 0
+        while True:
+            _, flags, _, n = self.poll()
+            self._pending_controls = flags & {"x", "l", "m"}
+            if n <= 256:
+                break
         self._review_line = ""
         self._esc_state = 0
 
@@ -522,38 +536,47 @@ class KeyReader:
             flags.add(key)
             self._review_line = ""
         elif key in ("\r", "\n"):
-            line = " ".join(self._review_line.strip().split())
-            if line in ("yes", "no"):
-                flags.add(f"review_{line}")
-            elif line.startswith("yes "):
-                tail = line[4:].strip()
-                if tail.isdigit():
+            # 超长行不能把截断后的前缀（例如 y 加空格）当成有效确认。
+            line = ("输入过长" if len(self._review_line) > self.REVIEW_LINE_MAX
+                    else " ".join(self._review_line.split()))
+            if line:
+                # 同一轮读到多条非空回复时，集合会吞掉 y + yes 之类的重复确认。
+                if any(flag.startswith("review_") for flag in flags):
+                    flags.add("review_conflict")
+                word, _, tail = line.partition(" ")
+                if line in ("y", "yes"):
+                    flags.add("review_yes")
+                elif line in ("n", "no"):
+                    flags.add("review_no")
+                elif word in ("y", "yes") and tail.isdigit():
                     flags.add(f"review_yes:{int(tail)}")
                 else:
                     flags.add(f"review_invalid:{line}")
-            elif line:
-                flags.add(f"review_invalid:{line}")
             self._review_line = ""
+        elif len(self._review_line) > self.REVIEW_LINE_MAX:
+            return  # 已超长，丢弃至回车，仍响应上面的控制键
         elif key in ("\x7f", "\b"):
             self._review_line = self._review_line[:-1]
-        elif " " <= key <= "~" and len(self._review_line) < 16:
+        elif " " <= key <= "~":
             self._review_line += key
 
     def poll(self):
         """
         读空缓冲区。返回 (move_key, flags, eof, n_read)
           move_key: 本批里最后一个方向/悬停键，没有则 None
-          flags:    集合，含本批出现过的 'x' / 'l' / 't' / 'g' / 'm' / 'y' / 'n' / 'c' / '1'–'5' (选点)
+          flags:    集合，含本批出现过的 'x' / 'l' / 'j' / 't' / 'g' / 'm' / 'y' / 'n' / 'c' / '1'–'5' (选点)
           eof:      stdin 已关闭 (SSH 断连)
         """
         move = None
-        flags = set()
+        flags, self._pending_controls = self._pending_controls, set()
         eof = False
         n = 0
         while self._select.select([self.fd], [], [], 0.0)[0]:
             try:
                 ch = os.read(self.fd, 1)
-            except OSError:
+            except OSError as exc:
+                # 伪终端挂断也可能报告 EIO，此时与读到空串一样处理。
+                eof = exc.errno in (errno.EIO, errno.EBADF)
                 break
             if not ch:
                 eof = True
@@ -564,7 +587,7 @@ class KeyReader:
                 self._review_key(k, flags)
             elif k in self.MOVE_KEYS:
                 move = k
-            elif k in ('x', 'l', 't', 'g', 'm', 'y', 'n', 'c', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
+            elif k in ('x', 'l', 'j', 't', 'g', 'm', 'y', 'n', 'c', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
             if n > 256:          # 极端积压，别把这一轮卡死
                 break

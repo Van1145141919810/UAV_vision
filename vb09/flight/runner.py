@@ -240,7 +240,8 @@ def main():
                 if F.height is not None and F.height.config.active:
                     F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
                     landing_complete = phase_auto_land(set_mode)
-                elif patrol is not None and not (F.site_report or {}).get("patrol_handed_off"):
+                elif F.direct_land.is_set() or (patrol is not None and not (F.site_report or {}).get("patrol_handed_off")):
+                    # 交接前撤销原起飞、移动或轨迹指令。重复 L 不再次切模式。
                     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                     landing_complete = phase_auto_land(set_mode)
                 else:

@@ -34,7 +34,8 @@ class FlightContext(object):
         # =============================================================================
         # ================================   全局   ===================================
         self.abort_flag = threading.Event()  # FATAL: 立即停桨
-        self.land_flag = threading.Event()  # LAND:  冻结 → 缓降 → AUTO.LAND
+        self.land_flag = threading.Event()  # 结束任务并就地降落
+        self.direct_land = threading.Event()  # L 键锁存，跳过或中断任务侧下降
         self.abort_reason = [None]
         self.land_reason = [None]
         self.exc_reason = [None]  # 飞行序列里的普通异常 (不是 FATAL, 不停桨)
@@ -114,7 +115,7 @@ def cells_from_voltage(v):
 
 # abort 分级
 SEV_FATAL = "FATAL"   # 空中停桨
-SEV_LAND  = "LAND"    # 冻结 → 缓降 → AUTO.LAND
+SEV_LAND  = "LAND"    # 就地降落（按请求选择是否先缓降）
 _MAV_RESULT = {0: "ACCEPTED", 1: "TEMPORARILY_REJECTED", 2: "DENIED",
                3: "UNSUPPORTED", 4: "FAILED", 5: "IN_PROGRESS", 6: "CANCELLED"}
 
@@ -187,10 +188,10 @@ def request_abort(reason):
         F.abort_flag.set()
 
 
-def request_land(reason):
-    """
-    LAND —— 可恢复级。冻结当前 setpoint，走 descend + AUTO.LAND (就地, 不回原点)。
-    """
+def request_land(reason, *, direct=False):
+    """保留首个 LAND 原因。L 可将已有缓降请求升级为直接交接，不能撤销急停或接管。"""
+    if direct and not F.abort_flag.is_set() and F.takeover[0] is None:
+        F.direct_land.set()
     if not F.land_flag.is_set() and not F.abort_flag.is_set():
         rospy.logerr(f"*** ABORT [{SEV_LAND}]: {reason} — 转入降落 ***")
         F.land_reason[0] = reason

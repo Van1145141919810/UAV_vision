@@ -22,9 +22,9 @@ const PHASE_HINT = {
   preflight: "起飞前检查中（MAVROS / 位姿 / VINS / 视觉 / 静止漂移 / COM_OBL_ACT）…",
   preflight_failed: "起飞前检查未通过 —— 原因在飞行终端里",
   prime: "预热设定点，马上切 OFFBOARD 并解锁", offboard_switch: "切 OFFBOARD…", arm: "解锁…",
-  takeoff: "起飞中  ·  L = 就地降落  X = 停桨",
-  hover: "悬停  ·  L = 就地降落   X = 停桨",
-  teleop: "手动段  ·  WASD 平移  R/F 升降  Q/E 转向  空格 悬停  ·  L = 降落   X = 停桨",
+  takeoff: "起飞中  ·  L = 请求 PX4 紧急降落  X = 停桨",
+  hover: "悬停  ·  L = 请求 PX4 紧急降落   X = 停桨",
+  teleop: "手动段  ·  WASD 平移  R/F 升降  Q/E 转向  空格 悬停  ·  J = 正常降落   L = 请求 PX4 紧急降落   X = 停桨",
   return_home: "返航中（历史任务；当前版本已改为原地降落）", descend: "下降中", auto_land: "PX4 自动降落中，等落地上锁",
   cleanup: "飞行结束", handover: "飞手接管中 —— 脚本只看不动"};
 const FLYING = new Set(["takeoff","hover","teleop","return_home","descend","auto_land","handover"]);

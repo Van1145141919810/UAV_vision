@@ -116,10 +116,47 @@ class PatrolLiveTest(unittest.TestCase):
             os.write(writer_fd, b"yes 7\n")
             self.assertEqual(keys.poll()[:2], (None, {"review_yes:7"}))
             os.write(writer_fd, b"yess\x7f\nno\nxlm")
-            self.assertEqual(keys.poll()[:2], (None, {"review_yes", "review_no", "x", "l", "m"}))
+            self.assertEqual(keys.poll()[:2], (None, {"review_yes", "review_no", "review_conflict", "x", "l", "m"}))
             keys.end_review()
             os.write(writer_fd, b"st")
             self.assertEqual(keys.poll()[:2], ("s", {"t"}))
+        finally:
+            os.close(writer_fd)
+            os.close(reader_fd)
+
+    def test_review_shortcuts_are_line_based_and_scoped_to_review(self):
+        reader_fd, writer_fd = os.pipe()
+        try:
+            with patch("sys.stdin", SimpleNamespace(fileno=lambda: reader_fd)):
+                keys = KeyReader()
+
+            def reply(data):
+                os.write(writer_fd, data)
+                move, flags, _, _ = keys.poll()
+                self.assertIsNone(move)
+                self.assertFalse(flags & {"y", "n"})
+                return patrol_step.PatrolObserve._parse_review(flags)[:2]
+
+            os.write(writer_fd, b"y\nn\n")
+            keys.begin_review()
+            self.assertEqual(reply(b"Y"), (None, None))
+            self.assertEqual(reply(b"\r\n"), ("yes", None))
+            self.assertEqual(reply(b"n"), (None, None))
+            self.assertEqual(reply(b"\n"), ("no", None))
+            self.assertEqual(reply(b"y 7\n"), ("yes", 7))
+            self.assertEqual(reply(b"N\n"), ("no", None))
+            self.assertEqual(reply(b"no\n"), ("no", None))
+            for bad in (b"yy\n", b"yn\n", b"y7\n", b"n 7\n", b"y -1\n"):
+                self.assertEqual(reply(bad), ("invalid", None))
+            self.assertEqual(reply(b"y" + b" " * 15 + b"n\n"), ("invalid", None))
+            for batch in (b"y\nn\n", b"y\nyes\n", b"n\nno\n", b"y 7\ny 8\n", b"yn\ny\n"):
+                self.assertEqual(reply(batch), ("conflict", None))
+            self.assertEqual(reply(b"y"), (None, None))
+            keys.begin_review()
+            self.assertEqual(reply(b"\n"), (None, None))
+            keys.end_review()
+            os.write(writer_fd, b"YN")
+            self.assertEqual(keys.poll()[:2], (None, {"y", "n"}))
         finally:
             os.close(writer_fd)
             os.close(reader_fd)
@@ -649,6 +686,11 @@ class PatrolLiveTest(unittest.TestCase):
             os.write(writer_fd, b"yes\n")
             keys.begin_review()
             self.assertEqual(keys.poll()[:2], (None, set()))
+            # 短暂失联恢复后重新提示，不能使用期间积压的 yes 或吃掉安全键。
+            os.write(writer_fd, b"yes\nxlmye")
+            keys.begin_review()
+            os.write(writer_fd, b"s\n")
+            self.assertEqual(keys.poll()[:2], (None, {"x", "l", "m", "review_invalid:s"}))
             # ANSI 方向键转义序列不应污染后续 yes 输入
             os.write(writer_fd, b"\x1b[Ayes\n")
             self.assertEqual(keys.poll()[:2], (None, {"review_yes"}))
@@ -666,7 +708,7 @@ class PatrolLiveTest(unittest.TestCase):
         # 冲突输入（yes + no 或多个 yes:<id>）绝不自动解释为同意
         self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_yes", "review_no"})[0], "conflict")
         self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_yes:3", "review_yes:9"})[0], "conflict")
-        self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_invalid:y"})[0], "invalid")
+        self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_invalid:yy"})[0], "invalid")
 
     def test_review_does_not_silently_swap_default_track_when_candidates_change(self):
         goal = (1.0, 0.0, 1.5)

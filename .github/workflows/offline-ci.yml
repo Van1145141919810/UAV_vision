@@ -1,0 +1,98 @@
+name: Offline CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      legacy:
+        description: 额外对照完整历史基线（存在已知差异）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  offline:
+    name: offline-${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.legacy && '["fast","simulation","legacy"]' || '["fast","simulation"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install offline test dependencies
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 opencv-python-headless==4.12.0.88 PyYAML==6.0.3 pyzmq==27.1.0 msgpack==1.1.2
+          python -m pip check
+
+      - name: Python 3.8 syntax, mode isolation and wiring
+        if: matrix.suite == 'fast'
+        run: |
+          python tools/py38_check.py
+          python tools/mode_isolation_check.py
+          python tools/wiring_check.py
+          python tools/calib_check.py
+          python tools/geom_check.py
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Height, patrol and terminal
+        if: matrix.suite == 'fast'
+        run: |
+          python tools/tfmini_plus_test.py
+          python tools/ground_clearance_test.py
+          python tools/height_protection_test.py
+          python tools/patrol_live_test.py
+          python tools/patrol_preview_check.py
+          python tools/terminal_output_check.py
+      - name: Monitor and web UI
+        if: matrix.suite == 'fast'
+        run: |
+          python tools/monitor_status_test.py
+          python tools/dev/js_check.py
+          node --test tools/monitor_status_test.js
+      - name: Profiles, planning and fusion
+        if: matrix.suite == 'fast'
+        run: |
+          python tools/profile_radius_test.py
+          python tools/baseline/dryrun_dump.py
+          python tools/baseline/plan_grid.py
+          python tools/baseline/fuse_replay.py
+      - name: Red dot detection, review and tracking
+        if: matrix.suite == 'fast'
+        run: |
+          python tools/reddot_mission_test.py --quick --strict
+          python tools/reddot_depth_sim.py
+          python tools/reddot_track_sim.py
+          python tools/reddot_normal_sim.py
+
+      - name: Red dot missions with ROS stubs
+        if: matrix.suite == 'simulation'
+        run: python -u tools/reddot_mission_test.py --strict
+
+      # Keep failures visible, but run the historical pixel and snapshot comparisons only on request.
+      - name: Full historical baseline
+        if: matrix.suite == 'legacy'
+        run: python -u tools/baseline/run_all.py

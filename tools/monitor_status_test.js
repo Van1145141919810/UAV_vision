@@ -73,6 +73,41 @@ test("simulated request, descent, automatic landing and cleanup are distinct", (
   }
 });
 
+test("manual J uses live landing config, descent reports the actual controller", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run("var hp={config:{agl_landing:'激光辅助'}}; updateHint({phase:'gate',gate:{seg:'manual'},height_protection:hp})");
+  assert.match($("#hint-t").textContent, /J 正常降落（激光辅助）.*L 请求 PX4 紧急降落/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'}})");
+  assert.doesNotMatch($("#hint-t").textContent, /激光辅助/);
+  assert.match($("#hint-t").textContent, /J 正常降落.*L 请求 PX4/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{stage:'patrol',state:'paused'},height_protection:{config:{agl_landing:'局部 Z'}}})");
+  assert.match($("#hint-t").textContent, /巡逻已暂停.*J 正常降落（局部 Z）.*L 请求 PX4/);
+  run("updateHint({phase:'descend',height_protection:hp})");
+  assert.doesNotMatch($("#hint-t").textContent, /激光辅助降落中/);
+  run("hp.latest={phase:'descend',decision:{state:'laser_landing'}}; updateHint({phase:'descend',height_protection:hp})");
+  assert.match($("#hint-t").textContent, /激光辅助降落中.*L.*PX4.*落地状态未核实/);
+  run("updateHint({phase:'descend',land:true,height_protection:hp})");
+  assert.match($("#hint-t").textContent, /正在交接 PX4/);
+  assert.doesNotMatch($("#hint-t").textContent, /按 L/);
+});
+
+test("dash deferral and handoff confirmation remain distinct from touchdown", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run("updateHint({phase:'gate',gate:{seg:'dash'}})");
+  assert.match($("#hint-t").textContent, /L 仅记录.*结束后才交接/);
+  run("updateHint({phase:'gate',land:true,gate:{seg:'brake',land_deferred:'gate L 键'}})");
+  assert.match($("#hint-t").textContent, /已收到降落请求.*结束后才交接/);
+  for (const [state, expected] of [["requested", "等待 PX4 确认"], ["confirmed", "PX4 已确认 AUTO.LAND"],
+                                  ["unconfirmed", "PX4 接管未确认"]]) {
+    run(`updateHint({phase:'auto_land',land:true,landing_handoff:'${state}'})`);
+    assert.ok($("#hint-t").textContent.includes(expected));
+    assert.match($("#hint-t").textContent, /落地状态未核实/);
+  }
+  assert.equal($("#hint").className, "bad");
+});
+
 test("phase without request and request without reason do not invent data", () => {
   const {$, run} = view();
   run("S.mode='ros'; updateHint({phase:'auto_land',land:false})");
@@ -140,7 +175,9 @@ test("hint shows patrol review default track and paused/cancelled mission states
   const {$, run} = view();
   run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
   run("updateHint({phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review',waypoint_id:'P1',default_track_id:9,remaining_s:25}})");
-  assert.match($("#hint-t").textContent, /默认轨迹 9.*25 秒/);
+  assert.match($("#hint-t").textContent, /默认轨迹 9.*25 秒.*y 确认.*y <轨迹ID>.*n 继续巡逻.*回车/);
+  run("updateHint({phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review',waypoint_id:'P1',recovering:true}})");
+  assert.match($("#hint-t").textContent, /P1.*确认已作废.*重新确认/);
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'paused',stage:'patrol',paused_waypoint:'P1'}})");
   assert.match($("#hint-t").textContent, /巡逻已暂停.*P1.*T = 恢复.*N = 结束巡逻/);
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'cancelled',stage:'patrol'}})");

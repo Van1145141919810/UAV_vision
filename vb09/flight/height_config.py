@@ -149,7 +149,7 @@ HEIGHT_KNOBS = [
     dict(_choice("agl_takeoff", "起飞高度参照", ["局部 Z", "激光辅助"]),
          help="局部 Z 是 PX4 估算的竖直位置。激光辅助使用下视测距提供的离地高度。"),
     dict(_choice("agl_landing", "降落高度参照", ["局部 Z", "激光辅助"]),
-         help="局部 Z 是 PX4 估算的竖直位置。激光辅助使用下视测距提供的离地高度。"),
+         help="激光辅助按下视测距下降，近地交给 PX4。手动段 J 按本档案降落。L 请求 PX4 紧急降落，冲刺中延后至制动结束。"),
     _choice("agl_px4_height_source", "预期 PX4 主高度源", ["任一非测距", *PX4_HEIGHT_SOURCES]),
     dict(_number("agl_takeoff_max_m", "起飞净空上限", "m", 0.20, 20.0),
          warn_hi=(12.0, "超过 TFmini Plus 12.0 m 标称量程"),

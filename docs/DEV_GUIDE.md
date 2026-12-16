@@ -38,6 +38,7 @@ python3 tools/mode_isolation_check.py         # 模式元数据一致性 + 静�
 python3 tools/geom_check.py                   # Python 与 JS 靶面坐标对拍（需 node）
 python3 tools/wiring_check.py                 # 感知插件注册表 / 接口 / 不拉 cv2 / 版本检查（需 numpy）
 python3 tools/calib_check.py                  # 标定尺寸 / swap_halves / flip_180 检查（需 cv2+numpy）
+python3 tools/reddot_mission_test.py          # 20 cm 搜索、人工移交、抵近、穿环与丢失，--quick 只跑快速检查
 python3 tools/reddot_depth_sim.py             # 红点直径自标定 / 继承 / 旋转防漂仿真
 python3 tools/reddot_normal_sim.py            # 红点多视角法向共识仿真
 python3 tools/reddot_track_sim.py             # 红点分桶后验 / 立体比例 / 选点仿真

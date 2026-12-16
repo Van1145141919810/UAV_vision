@@ -729,6 +729,7 @@ def build_telemetry(read_ground_clearance=None):
         "land": bool(F.land_flag.is_set()),
         "abort_reason": F.abort_reason[0],
         "land_reason": F.land_reason[0],
+        "landing_handoff": F.landing_handoff[0],
         "takeover": F.takeover[0],              # 被接管时 = 飞控模式名
         "t_requested": False,
         "shadow": bool(C.GATE_SHADOW),
@@ -747,6 +748,8 @@ def build_telemetry(read_ground_clearance=None):
         "safety": sections.get("safety", {}),
         "gate": sections.get("gate", {}),
     }
+    if "mission" in sections:
+        payload["mission"] = sections["mission"]
     if "patrol" in sections:
         payload["patrol"] = sections["patrol"]
     if read_ground_clearance is not None:

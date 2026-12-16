@@ -288,7 +288,7 @@ class PatrolObserve(Step):
             f[len("review_invalid:"):] for f in flags
             if isinstance(f, str) and f.startswith("review_invalid:")
         )
-        if (has_no and yes_flags) or len(yes_flags) > 1:
+        if "review_conflict" in flags or (has_no and yes_flags) or len(yes_flags) > 1:
             return "conflict", None, None
         if has_no:
             return "no", None, None
@@ -301,80 +301,101 @@ class PatrolObserve(Step):
             return "invalid", None, invalids[0]
         return None, None, None
 
-    def _review(self, ctx, goal, waypoint, sector, tracks, scores=None):
+    def _review(self, ctx, goal, waypoint, sector, tracks, scores=None, *, rejected=None, budgets=None):
+        """仅 no 写入航点拒绝集合。暂停、过期和超时消耗各轨迹剩余的复核时间。"""
+        rejected = set() if rejected is None else rejected
+        budgets = {} if budgets is None else budgets
         mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
         snapshot_tracks = set(tracks)
+        prompted = set(tracks)
         ordered = sorted(snapshot_tracks, key=lambda tid: (-(scores or {}).get(tid, 0.0), tid))
         default_id = ordered[0]
+        budget = min(budgets.get(tid, REVIEW_TIMEOUT_S) for tid in tracks)
         ctx.set_seg("patrol_review", f"{waypoint} 原位悬停，等待红点确认")
         ctx.keys.begin_review()
         self._stats["review_count"] += 1
         if len(ordered) > 1:
             rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现多个红点 {ordered}（默认轨迹 {default_id}）。"
-                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes（结束巡逻并默认选 {default_id} 进入{mode_label}模式）、"
-                          f"yes <轨迹ID>，或 no 继续巡逻，然后按回车。")
+                          f"请在 {math.ceil(budget)} 秒内输入 y（默认选 {default_id} 进入{mode_label}模式）、"
+                          f"y <轨迹ID>，或 n 继续巡逻，然后按回车。")
         else:
             rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {ordered}。"
-                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes 结束巡逻并进入{mode_label}模式（轨迹 {default_id}），"
-                          f"或 no 继续巡逻，然后按回车。")
+                          f"请在 {math.ceil(budget)} 秒内输入 y 结束巡逻并进入{mode_label}模式（轨迹 {default_id}），"
+                          f"或 n 继续巡逻，然后按回车。")
         started = time.monotonic()
-        end = started + REVIEW_TIMEOUT_S
+        end = started + budget
+        recover_until = None
+        failed_at = None
         last_remaining = None
         dirty_telem = True
         try:
             while True:
                 now = self._tick_hold(ctx, goal)
-                remaining = max(0, math.ceil(end - time.monotonic()))
+                wall = time.monotonic()
+                remaining = max(0, math.ceil(end - wall))
                 if remaining != last_remaining or dirty_telem:
                     telem_put("patrol", {"state": "patrol_review", "waypoint_id": waypoint,
                                          "sector_index": sector, "candidate_ids": ordered,
                                          "default_track_id": default_id,
+                                         "recovering": recover_until is not None,
                                          "remaining_s": remaining, "next_mode": C.MISSION_MODE})
                     last_remaining = remaining
                     dirty_telem = False
                 if not remaining:
                     rospy.loginfo("[巡逻] 等待确认超时，继续扫视。")
                     return None
+                if recover_until is not None and wall >= recover_until:
+                    rospy.logwarn("[巡逻] 未恢复新鲜命中，继续扫视。")
+                    return None
                 kind, explicit_id, detail = self._parse_review(ctx.flags)
                 if kind == "conflict":
-                    rospy.logwarn("[巡逻] 检测到冲突或重复确认输入，未执行任何授权；请重新单独输入 yes / yes <轨迹ID> / no 后回车。")
+                    rospy.logwarn("[巡逻] 输入冲突或重复，请重新单独输入 y / y <轨迹ID> / n 后回车。")
                     continue
                 if kind == "invalid":
-                    rospy.logwarn(f"[巡逻] 未识别输入 {detail!r}，请输入完整 yes、yes <轨迹ID> 或 no 后回车。")
+                    rospy.logwarn(f"[巡逻] 未识别输入 {detail!r}，请输入 y、y <轨迹ID> 或 n 后回车。")
                     continue
                 if kind == "no":
+                    rejected.update(snapshot_tracks)
                     rospy.loginfo("[巡逻] 操作员选择继续巡逻。")
                     return None
-                if kind == "yes":
+                if recover_until is not None or kind == "yes":
                     fresh, fresh_scores = set(), {}
-                    self._observe(ctx, now, now - C.GATE_STATUS_MAX_AGE, set(), fresh, scores=fresh_scores)
-                    if explicit_id is not None:
-                        if explicit_id not in snapshot_tracks and explicit_id not in fresh:
-                            rospy.logwarn(f"[巡逻] 轨迹 {explicit_id} 不在当前候选 {ordered} 中，请重新输入。")
+                    began = now - C.GATE_STATUS_MAX_AGE
+                    if failed_at is not None:
+                        # 采集和实际命中均须晚于失败时刻，重发旧包或仅更新帧时间不算恢复。
+                        began = max(began, failed_at + 1e-6)
+                    self._observe(ctx, now, began, set(), fresh, scores=fresh_scores)
+                    fresh = {tid for tid in fresh - rejected if budgets.get(tid, REVIEW_TIMEOUT_S) > 0}
+                    chosen = default_id if explicit_id is None else explicit_id
+                    if recover_until is not None:
+                        if not fresh:
                             continue
-                        if explicit_id in fresh:
-                            chosen = explicit_id
-                        else:
-                            rospy.logwarn(f"[巡逻] 轨迹 {explicit_id} 已离开画面或观测已过期，继续搜索。")
+                    elif chosen not in snapshot_tracks and chosen not in fresh:
+                        rospy.logwarn(f"[巡逻] 轨迹 {chosen} 不在当前候选 {ordered} 中，请重新输入。")
+                        continue
+                    elif not fresh:
+                        if failed_at is not None:
+                            rospy.logwarn("[巡逻] 再次确认时观测过期，继续扫视。")
                             return None
-                    else:
-                        # 严格保持授权一致性：仅确认提示展示的默认轨迹，不静默替换成其他轨迹
-                        if default_id in fresh:
-                            chosen = default_id
-                        elif fresh:
-                            old_default = default_id
-                            snapshot_tracks = set(fresh)
-                            ordered = sorted(fresh, key=lambda tid: (-fresh_scores.get(tid, 0.0), tid))
-                            default_id = ordered[0]
-                            dirty_telem = True
-                            rospy.logwarn(
-                                f"[巡逻] 原默认轨迹 {old_default} 已不在最新观测中（当前可见 {ordered}），"
-                                f"本次 yes 未自动改选；请重新输入 yes（默认 {default_id}）、yes <轨迹ID> 或 no 继续巡逻。"
-                            )
-                            continue
-                        else:
-                            rospy.logwarn("[巡逻] 候选已离开画面或观测已过期，继续搜索。")
-                            return None
+                        failed_at = now
+                        recover_until = min(end, wall + C.PATROL_REVIEW_RECOVERY_S)
+                        dirty_telem = True
+                        rospy.logwarn(f"[巡逻] 轨迹 {chosen} 观测过期，本次确认作废，原位等新命中最多 "
+                                      f"{recover_until - wall:.1f}s。")
+                        continue
+                    if recover_until is not None or chosen not in fresh:
+                        # 恢复或换候选时，当拍输入一律不授权，等待下一次完整确认。
+                        recover_until = None
+                        snapshot_tracks = fresh
+                        prompted.update(fresh)
+                        ordered = sorted(fresh, key=lambda tid: (-fresh_scores[tid], tid))
+                        default_id = ordered[0]
+                        ctx.keys.begin_review()
+                        self._stats["review_count"] += 1
+                        dirty_telem = True
+                        rospy.logwarn(f"[巡逻] 重新确认候选 {ordered}，剩余 {remaining}s。请重新输入 "
+                                      f"y（默认 {default_id}）、y <轨迹ID> 或 n 后回车。")
+                        continue
                     ctx.gate_in.send_select({"mode": "track", "trk_id": int(chosen)}, why="巡逻终端确认")
                     self._stats["end_reason"] = "handoff"
                     telem_put("patrol", {"state": "patrol_handoff", "waypoint_id": waypoint,
@@ -383,7 +404,10 @@ class PatrolObserve(Step):
                     rospy.loginfo(f"[巡逻] 已确认红点轨迹 {chosen}，结束巡逻并移交进入{mode_label}模式。")
                     return chosen
         finally:
-            self._stats["review_wait_s"] += max(0.0, time.monotonic() - started)
+            elapsed = max(0.0, time.monotonic() - started)
+            self._stats["review_wait_s"] += elapsed
+            for tid in prompted:
+                budgets[tid] = max(0.0, budgets.get(tid, REVIEW_TIMEOUT_S) - elapsed)
             ctx.keys.end_review()
 
     def _scan(self, ctx, goal, point, yaw, *, start_sector=0, reviewed_tracks=None):
@@ -392,10 +416,12 @@ class PatrolObserve(Step):
         count = 360 // step
         last_observation = None
         reviewed_tracks = set() if reviewed_tracks is None else set(reviewed_tracks)
+        budgets = self._progress.setdefault("review_budgets", {}) if self._progress is not None else {}
         for i in range(start_sector, count):
             if self._progress is not None:
                 self._progress["sector_idx"] = i
-                self._progress["reviewed_tracks"] = set(reviewed_tracks)
+                self._progress["reviewed_tracks"] = reviewed_tracks
+            deferred = set()
             sector_yaw = wrap_pi(yaw + math.radians(i * step))
             remaining_dwell = float(point["dwell_s"])
             total_frames = 0
@@ -404,8 +430,8 @@ class PatrolObserve(Step):
                 status = {"state": "patrol_scan", "waypoint_id": point["id"],
                           "sector_index": i + 1, "sector_count": count}
                 telem_put("patrol", dict(status, last_observation=last_observation))
-                frames, tracks = self._look(ctx, goal, sector_yaw, remaining_dwell,
-                                            reviewed_tracks=reviewed_tracks)
+                skip = reviewed_tracks | deferred | {tid for tid, left in budgets.items() if left <= 0}
+                frames, tracks = self._look(ctx, goal, sector_yaw, remaining_dwell, reviewed_tracks=skip)
                 total_frames += frames
                 seen_tracks.update(tracks)
                 self._stats["tracks_seen"].update(tracks)
@@ -413,17 +439,15 @@ class PatrolObserve(Step):
                 last_observation = {"sector_index": i + 1, "frames": total_frames,
                                     "track_ids": sorted(seen_tracks)}
                 telem_put("patrol", dict(status, last_observation=last_observation))
-                candidates = set(tracks) - reviewed_tracks
+                candidates = set(tracks) - skip
                 if candidates:
-                    reviewed_tracks.update(candidates)
-                    if self._progress is not None:
-                        self._progress["reviewed_tracks"] = set(reviewed_tracks)
                     chosen = self._review(ctx, goal, point["id"], i + 1, candidates,
-                                          scores=self._last_scores)
+                                          scores=self._last_scores, rejected=reviewed_tracks, budgets=budgets)
                     if chosen is not None:
                         return {"goal": goal, "waypoint_id": point["id"],
                                 "sector_index": i + 1, "trk_id": chosen,
                                 "summary": self.summary()}
+                    deferred.update(candidates)  # 过期只跳过本档，下一档有新观测仍可提示
                     ctx.set_seg("patrol_scan", f"{point['id']} 继续扫视")
                     if remaining_dwell > 1e-3:
                         continue
@@ -498,7 +522,8 @@ class PatrolObserve(Step):
             goal, point = world[i], points[i]
             sector0 = start_sector if i == start_wp else 0
             reviewed0 = saved_reviewed if i == start_wp else set()
-            self._progress = {"wp_idx": i, "sector_idx": sector0, "reviewed_tracks": set(reviewed0)}
+            if not (resume and i == start_wp and self._progress is not None):
+                self._progress = {"wp_idx": i, "sector_idx": sector0, "reviewed_tracks": set(reviewed0)}
             self._leg(ctx, start, goal, point["id"])
             dx, dy, _ = vsub(goal, world[i - 1])
             if "look_yaw_deg" in point:

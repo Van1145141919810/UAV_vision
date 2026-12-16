@@ -41,6 +41,8 @@ class GateInput:
         self.lock = threading.Lock()
         self.last = None
         self.last_recv = None
+        self._current_sample = None
+        self._capture_high = float("-inf")
         self.n_msgs = 0
         self.cam = None
         self.cam_recv = None
@@ -66,8 +68,11 @@ class GateInput:
     def on_status(self, msg):
         try:
             st = json.loads(msg.data)
+            if not isinstance(st, dict):
+                raise ValueError
         except Exception:
             with self.lock:
+                self._current_sample = None
                 self.rej["bad"] += 1
             return
         now = rospy.Time.now().to_sec()
@@ -76,6 +81,12 @@ class GateInput:
         smp, why = self.judge(st, now, p_now)
         with self.lock:
             self.last, self.last_recv = st, now
+            # 最终确认只读本条判定。丢失后重发或乱序送达的旧成功帧不能恢复授权。
+            self._current_sample = None
+            stamp = st.get("t")
+            if type(stamp) in (int, float) and self._capture_high < stamp <= now + 0.05:
+                self._capture_high = stamp
+                self._current_sample = smp
             self.n_msgs += 1
             if smp is not None:
                 self.win.append(smp)
@@ -202,6 +213,11 @@ class GateInput:
     def latest_valid(self):
         with self.lock:
             return self.win[-1] if self.win else None
+
+    def current_observation(self):
+        """同一回调的原始状态与有效样本（可能为空），不回退到历史窗口。"""
+        with self.lock:
+            return self.last, self._current_sample
 
     def cam_mode(self):
         with self.lock:

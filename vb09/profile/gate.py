@@ -523,7 +523,7 @@ def _check_gate(g, *, protected_takeoff=False, patrol_mode=False):
     if get("GATE_ALLOW_SIM_DRIVE"):
         W.append("GATE_ALLOW_SIM_DRIVE=True —— 标了 sim 的识别结果也能驱动冲刺！只在台架测试时用")
     if get("GATE_SHADOW"):
-        W.append("GATE_SHADOW=True: 影子模式 —— 识别、锁定、规划照做, 不摆位、不冲刺; 做完回手动段 (可换位置再 T), L 降落")
+        W.append("GATE_SHADOW=True: 影子模式 —— 识别、锁定、规划照做, 不摆位、不冲刺; 做完回手动段 (可换位置再 T), J 正常降落 / L 紧急降落")
     elif mode == "dock":
         dd = get("GATE_DOCK_D_STOP") or 0.0
         prefix = "巡逻确认后进入停靠模式" if patrol_mode else "停靠模式 (mode = 停靠)"

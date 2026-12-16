@@ -92,10 +92,15 @@ def _intended(g, n):
     except (KeyError, TypeError):
         pass
     mode_line = _re.compile(r"^(\s*)模式          \S+ —— .*$")
-    new_key = _re.compile(r"(GATE_(DOCK|VSCAN|APPR|REFINE|SELECT|RELOCK)_|DOT_(D_MAX|SD_|SEL_|RIVAL_))")
+    # 巡逻确认过期后的恢复窗口也会出现在完整参数快照。
+    new_key = _re.compile(r"(GATE_(DOCK|VSCAN|APPR|REFINE|SELECT|RELOCK)_|DOT_(D_MAX|SD_|SEL_|RIVAL_)"
+                          r"|\bPATROL_REVIEW_RECOVERY_S\b)")
 
     def fix(x):
         if isinstance(x, str):
+            # 2026-12-16 影子模式提示改为 J 正常降落、L 紧急降落。
+            x = x.replace("做完回手动段 (可换位置再 T), J 正常降落 / L 紧急降落",
+                          "做完回手动段 (可换位置再 T), L 降落")
             x = mode_line.sub(lambda m: m.group(1) + "任务          穿环 (模式见下面 开关 / 档案 mode)", x)
             return x.replace("穿环 (stage12)", "穿环 (模式见下面 开关 / 档案 mode)")
         if isinstance(x, list):
