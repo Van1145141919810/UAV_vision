@@ -8,7 +8,7 @@ stage14_mission.py —— 实飞入口 (原 stage12_gate.py, 文件头曾写 sta
   任务模式    档案 mode = 冲刺 / 影子 / 停靠 → vb09/flight/modes.py   log,safety,preflight,phases,runner}.py
   步骤        vb09/flight/steps/*.py (Acquire / PlanDash / Reposition / Align / Commit / Dash / Shadow / StandOff / Hold)
   目标判定    vb09/perception/ring/judge.py (JUDGES["ring"])
-下面是原来的说明 (流程 / 键盘 / 安全分级都没变)。
+下文说明任务流程、键盘操作和安全分级。
 
 穿环 (撞环) 实飞脚本 v1: 悬停定位 → 冻结 → 按预定轨迹冲刺 → 原地降落
 -------------------------------------------------------------------------------
@@ -58,13 +58,14 @@ ROS 接口
 
 键盘
   手动段   W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | T = 开始找环/规划
-  冲刺前   M 或任一方向键 = 回手动段   L = 就地降落   X = 停桨   G = 确认冲刺 (只在 COMMIT 段有效)
+  降落键   手动段 J = 按档案正常降落，起飞、任务及下降中 L = 请求 PX4 紧急降落（冲刺和制动见下）
+  冲刺前   M 或任一方向键 = 回手动段   X = 停桨   G = 确认冲刺 (只在 COMMIT 段有效)
   冲刺中   X = 停桨 (立刻)   L / SSH 断连 = 记下, **刹停之后**再降落 (冲刺中缓降比刹完更危险)
 
 安全分级 (vb09/flight/safety.py)
   FATAL (空中停桨)   倾角 > MAX_TILT_DEG(30°) 持续 FATAL_CONFIRM_S / MAVROS 断链 / 按 X
                     按 G 后到刹停悬停结束: 倾角 > GATE_DASH_TILT_DEG(45°) 持续 0.3s (急刹 + 撞纸)
-  LAND  (缓降)       围栏、VIO 老化/跳变、视觉断供、速度超限、低电压、SSH 断连 …
+  LAND  (降落)       围栏、VIO 老化/跳变、视觉断供、速度超限、低电压、SSH 断连 …
                     —— 冲刺/制动段收到的 LAND **推迟到刹停后**执行 (见上)
   卡纸              冲刺中 (过纸面前) 实测速度比规划低 > GATE_STUCK_DV 且落后规划 > GATE_STUCK_DS
                     持续 GATE_STUCK_HOLD → 设定点改成当前位置 (停止前推) → 原地降落
@@ -150,11 +151,10 @@ if _fp is not None:
 # 放在 finalize 之后: --dry-run 已经在上面退出了, 所以网页预览(子进程)和
 # 在 tmux 里做 dry-run 都不受影响 —— 只拦"真飞"。
 #
-# 为什么: SSH 断连保护靠的是"断连后 stdin 读到 EOF → 立即缓降"(见 KeyReader)。
+# 为什么: SSH 断连保护靠的是"断连后 stdin 读到 EOF → 请求降落"(见 KeyReader)。
 #   tmux / screen / VSCode 内置终端在 SSH 断开后**继续替你保持伪终端**,
 #   stdin 永远不会 EOF:
 #     · 穿环段的识别/摆位/等 G 都会一直等下去, 直到各自超时
-#     · RC 的 SWC/SWD 是坏的 —— 键盘是唯一人工急停, 断了就只剩 QGC
 #   stdin 不是终端(nohup / 后台 / 网页启动)更糟: X 急停不存在, 也按不了 G。
 #   所以这几种情况一律拒绝起飞。VINS / mavros / flight_monitor 照常放 tmux 里。
 def _terminal_problems():
@@ -178,8 +178,7 @@ if __name__ == "__main__":
     if _probs:
         print("\n" + "!" * 78)
         print("拒绝起飞: 检测到 %s" % "、".join(_probs))
-        print("  这样运行时 SSH 断开不会让脚本收到 EOF, 断连自动降落保护失效;")
-        print("  RC 急停开关是坏的, 键盘是唯一人工急停通道。")
+        print("  这样运行时 SSH 断开不会让脚本收到 EOF, 断连自动降落保护失效。")
         print("")
         print("  请在笔记本上新开一个**普通**终端窗口(PowerShell / Windows Terminal):")
         print("      ssh visbot@<飞机IP>")

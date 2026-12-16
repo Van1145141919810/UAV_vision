@@ -7,6 +7,8 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| J 正常降落、L 请求 PX4 紧急降落与连发回归 | [双键操作与验证](docs/validation/2026-12-16-landing-keys.md) |
+| 冲刺按键连发排查及旧单键方案记录 | [复现与验收标准](docs/validation/2026-12-15-confirm-landing.md) · [按键诊断](docs/validation/commit_key_repeat.py) |
 | 当前 20 cm 红点搜索、人工取消、斜视抵近、穿环和失联回归 | [回归说明](docs/validation/2026-12-15-dot20.md) · [测试入口](tools/reddot_mission_test.py) |
 | 网页定高切换、短草地滤波、穿环交接与异常处理 | [激光辅助定高设计（待实施）](docs/LASER_HEIGHT_DESIGN.md) · [离线算例](docs/validation/height_fusion_examples.py) |
 | 四航点耗时、连续旋转估算、运动模糊测试、照片检测与闭环仿真 | [2026-12-15 验证记录](docs/validation/2026-12-15.md) |

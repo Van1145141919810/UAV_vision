@@ -1,7 +1,7 @@
 """20 cm 红点回归。只用 ROS 桩和临时档案，不依赖相机或飞行日志。
 
 python3 tools/reddot_mission_test.py --quick        # 搜索、确认、锁定条件
-python3 tools/reddot_mission_test.py                # 另跑四个真实时间闭环
+python3 tools/reddot_mission_test.py                # 另跑五个实时闭环，含停靠后 J 激光降落
 python3 tools/reddot_mission_test.py --quick --photo <原始jpg>
 """
 import argparse
@@ -38,7 +38,8 @@ from vb09.perception.stereo_rig import StereoRig
 from vb09.perception.reddot.wire import frame_from_msg, frame_to_msg
 from vision_bridge import make_T_BC
 
-SCENARIOS = ('patrol_dot20_loss', 'patrol_dot20_dock', 'patrol_dot20_dash', 'patrol_dot20_side_dash')
+SCENARIOS = ('patrol_dot20_loss', 'patrol_dot20_dock', 'patrol_dot20_dash', 'patrol_dot20_side_dash',
+             'patrol_dot20_dock_height')
 
 
 class Search(unittest.TestCase):

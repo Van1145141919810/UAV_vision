@@ -18,7 +18,7 @@ VScan     (2026-11-05, GATE_VSCAN_DZ > 0 才做; = 0 时什么都不做, 也不�
 Hold      在 S 悬停 GATE_DOCK_HOLD_S 秒; gate.csv 照常每拍一行。结束时打印验收数:
             停靠误差 (飞机位置离 S, 中位数 / 最大)   要求 < 20 cm
             aim 横向抖动 (每帧观测投到靶面 h / v 的标准差)   要求 < 3 cm
-          然后回手动段 (换位置 T 再来 / L 降落), 和影子模式一样
+          然后回手动段 (换位置 T 再来 / J 正常降落 / L 紧急降落), 和影子模式一样
 """
 import math
 
@@ -190,7 +190,7 @@ class Hold(Step):
             ctx.dock.update(err_cm=round(e_med * 100, 1), err_max_cm=round(e_max * 100, 1),
                             aim_sd_cm=sd, done=True, ok=bool(ok_e and ok_a))
         ctx.outcome = "dock"
-        ctx.again("停靠做完了 (结果见日志 / 网页) —— 换个位置 T 再来, 或 L 降落")
+        ctx.again("停靠做完了 (结果见日志 / 网页) —— 换个位置 T 再来, 或 J 正常降落 / L 紧急降落")
         return lock
 
     @staticmethod

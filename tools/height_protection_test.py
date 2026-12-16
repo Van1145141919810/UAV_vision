@@ -22,7 +22,7 @@ import rospy
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from mavros_msgs.msg import EstimatorStatus, ExtendedState, PositionTarget, State
 
-from vb09.flight import config as C, devices, height_control, phases
+from vb09.flight import config as C, devices, height_control, mission, phases
 from vb09.flight.ctx import F
 from vb09.flight.devices import SetpointState, Telemetry
 from vb09.flight.ground_clearance_input import BootstrapInput, GroundClearanceInput
@@ -637,6 +637,133 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertEqual(self.control.latest["effective"]["mode"], "WITHHELD")
 
 
+class ManualLandingTest(unittest.TestCase):
+    def setUp(self):
+        self.control = Mock(config=HeightConfig(agl_landing="激光辅助"))
+        self.control.decision.return_value = SimpleNamespace(state="local_z", blocks_mission=False)
+        change = patch.multiple(F, height=self.control, takeover=[None], land_flag=Event(), direct_land=Event(),
+                                land_reason=[None], abort_flag=Event(), abort_reason=[None],
+                                sub_mode_ref=["manual"])
+        change.start()
+        self.addCleanup(change.stop)
+        self.ctx = SimpleNamespace(keys=Mock(), seg="manual", back_ok=False, land_deferred=None)
+        self.ctx.keys.poll.return_value = (None, {"l"}, False, 1)
+
+    def test_manual_j_uses_normal_exit_for_both_height_references(self):
+        self.ctx.keys.poll.return_value = (None, {"j"}, False, 1)
+        for control in (self.control, None, Mock(config=HeightConfig())):
+            if control is not None:
+                control.decision.return_value.blocks_mission = False
+            with patch.object(F, "height", control), self.assertRaises(mission._ManualLanding):
+                MissionCtx._poll_operator(self.ctx, False)
+            self.assertFalse(F.land_flag.is_set())
+            self.assertFalse(F.direct_land.is_set())
+            self.assertIsNone(F.land_reason[0])
+
+    def test_j_ignored_outside_manual_or_during_protection(self):
+        self.ctx.keys.poll.return_value = (None, {"j"}, False, 1)
+        for seg in ("patrol_review", "commit", "dash", "brake", "manual"):
+            self.ctx.seg = seg
+            self.control.decision.return_value.blocks_mission = seg == "manual"
+            MissionCtx._poll_operator(self.ctx, seg in ("dash", "brake"))
+            self.assertFalse(F.land_flag.is_set())
+        self.control.decision.return_value.blocks_mission = False
+        MissionCtx._poll_operator(self.ctx, False, allow_back=False)
+
+    def test_terminal_j_and_repeated_l_both_orders(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as tty, patch.object(sys, "stdin", tty), devices.KeyReader() as keys:
+            self.ctx.keys = keys
+            os.write(master, b"Jjj")
+            with self.assertRaises(mission._ManualLanding):
+                MissionCtx._poll_operator(self.ctx, False)
+            for batch in (b"jLlJ", b"Lj", b"LLLLL", b"l"):
+                os.write(master, batch)
+                with self.assertRaises(mission.GateStop):
+                    MissionCtx._poll_operator(self.ctx, False)
+                self.assertTrue(F.direct_land.is_set())
+                self.assertEqual(F.land_reason[0], "gate L 键")
+
+    def test_manual_transition_only_preserves_safety_keys(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as tty, patch.object(sys, "stdin", tty):
+            os.write(master, b"jtwgL")
+            with devices.KeyReader(preserve_pending=True) as keys:
+                os.write(master, b"xtj")
+                keys.drain()
+                self.assertEqual(keys.poll()[:2], (None, {"l", "x"}))
+
+    def test_emergency_and_eof_win_over_manual_j(self):
+        self.ctx.keys.poll.return_value = (None, {"j"}, False, 1)
+        for reason in ("battery low", "VIO stale"):
+            F.land_flag.set()
+            F.land_reason[0] = reason
+            with self.assertRaises(mission.GateStop):
+                MissionCtx._poll_operator(self.ctx, False)
+            self.assertTrue(F.land_flag.is_set())
+            self.assertEqual(F.land_reason[0], reason)
+        F.land_flag.clear()
+        self.ctx.keys.poll.return_value = (None, {"j"}, True, 1)
+        with self.assertRaises(mission.GateStop):
+            MissionCtx._poll_operator(self.ctx, False)
+        self.assertIn("EOF", F.land_reason[0])
+
+    def test_manual_keys_do_not_override_takeover_or_abort(self):
+        self.ctx.keys.poll.return_value = (None, {"j", "l"}, False, 2)
+        F.takeover[0] = "POSCTL"
+        with self.assertRaisesRegex(mission.GateStop, "接管"):
+            MissionCtx._poll_operator(self.ctx, False)
+        self.assertFalse(F.direct_land.is_set())
+        F.takeover[0] = None
+        F.land_flag.clear()
+        self.ctx.keys.poll.return_value = (None, {"j", "l", "x"}, False, 3)
+        with self.assertRaisesRegex(RuntimeError, "X 键"):
+            MissionCtx._poll_operator(self.ctx, False)
+        self.assertTrue(F.abort_flag.is_set())
+
+    def test_l_outside_manual_or_during_protection_keeps_land_behavior(self):
+        for seg, blocked in (("manual", True), ("patrol_review", False), ("commit", False)):
+            with self.subTest(seg=seg):
+                F.land_flag.clear()
+                self.ctx.seg = seg
+                self.control.decision.return_value.blocks_mission = blocked
+                with self.assertRaises(mission.GateStop):
+                    MissionCtx._poll_operator(self.ctx, False)
+                self.assertTrue(F.land_flag.is_set())
+        F.land_flag.clear()
+        self.ctx.seg = "dash"
+        MissionCtx._poll_operator(self.ctx, True)
+        self.assertEqual(self.ctx.land_deferred, "gate L 键")
+
+    def test_queued_l_survives_terminal_transition_after_j(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as tty, patch.object(sys, "stdin", tty):
+            os.write(master, b"l")
+            with patch.object(rospy, "Rate") as rate:
+                rate.return_value.sleep.side_effect = AssertionError("未立即响应 L")
+                phases.laser_descend()
+        self.control.hold_for_handoff.assert_called_once_with("laser_descend L 键")
+        self.assertTrue(F.land_flag.is_set())
+
+    def test_loss_of_terminal_during_switch_or_descent_requests_handoff(self):
+        closed = Mock()
+        closed.poll.return_value = (None, set(), True, 0)
+        broken = Mock()
+        broken.poll.side_effect = OSError("tty")
+        for keys in (None, closed, broken):
+            F.land_flag.clear()
+            self.control.reset_mock()
+            with patch.object(phases, "_safety_keys", return_value=nullcontext(keys)), \
+                    patch.object(rospy, "Rate") as rate:
+                rate.return_value.sleep.side_effect = AssertionError("终端断开后仍在下降")
+                phases.laser_descend()
+            self.assertTrue(F.land_flag.is_set())
+            self.control.hold_for_handoff.assert_called_once_with(F.land_reason[0])
+
+
 class LandingSafetyTest(unittest.TestCase):
     def setUp(self):
         self.now = 10.
@@ -702,6 +829,25 @@ class LandingSafetyTest(unittest.TestCase):
 
         setpoint.set_zhold_mode.assert_called_once()
         control.hold_for_handoff.assert_called_once_with("VIO stale")
+
+    def test_l_interrupts_passive_local_descent_even_with_preexisting_fault(self):
+        C.derive()
+        for pending in (False, True):
+            keys, sp, flag = Mock(), Mock(), Event()
+            keys.poll.side_effect = [(None, {"j"}, False, 1), (None, {"j", "l"}, False, 2)]
+            if pending:
+                flag.set()
+            with patch.multiple(F, setpoint=sp, land_flag=flag, direct_land=Event(), abort_flag=Event(),
+                                land_reason=["battery" if pending else None], phase_ref=["gate"], envelope_dyn=[None]), \
+                    patch.object(self.tele, "z_filtered", return_value=1.), \
+                    patch.object(rospy, "Rate") as rate, \
+                    patch.object(phases, "_safety_keys", return_value=nullcontext(keys)):
+                phases.phase_descend(1., 0., 0., 0.)
+                self.assertTrue(F.direct_land.is_set())
+                self.assertEqual(F.land_reason[0], "battery" if pending else "descend L 键")
+                rate.return_value.sleep.assert_called_once()
+                sp.set_zhold_mode.assert_called_once()
+                sp.set_velocity_mode.assert_called_once_with(0., 0., 0., 0.)
 
     def test_emergency_key_remains_available_during_mode_confirmation(self):
         self.publish_state()

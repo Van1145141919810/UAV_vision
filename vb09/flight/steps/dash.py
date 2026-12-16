@@ -121,7 +121,7 @@ class Commit(Step):
                 ctx.fail("要按键确认冲刺, 但没有终端键盘")
             back = "回手动段" if (C.GATE_ABORT_TO_MANUAL and ctx.back_ok) else "降落"
             rospy.logwarn(f"[gate] ★★ 按 {go_key.upper()} 冲刺 (之后不能中止, 只有 X 停桨)  |  M / 方向键 = 不冲了, 回手动段  "
-                          f"|  L = 降落  |  {C.GATE_CONFIRM_TIMEOUT:.0f}s 不按 = {back}")
+                          f"|  L = 请求 PX4 紧急降落  |  {C.GATE_CONFIRM_TIMEOUT:.0f}s 不按 = {back}")
         rospy.logwarn("=" * 64)
         # 复核失败不重置时限。自动分支同样必须通过检查，拒绝后走原有退出流程。
         deadline = rospy.Time.now().to_sec() + C.GATE_CONFIRM_TIMEOUT

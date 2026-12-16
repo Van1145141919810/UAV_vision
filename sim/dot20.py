@@ -135,7 +135,7 @@ class Scene:
         elif seg == 'commit':
             key = 'g'
         elif seg == 'manual' and 'y\n' in self.sent:
-            key = 'l'
+            key = 'l' if self.loss else 'j'
         if key != self.last_state:
             self.last_state, self.since = key, time.monotonic()
         if key and key not in self.sent and time.monotonic() - self.since >= (.9 if key == 't' else .6):
@@ -184,6 +184,6 @@ class Scene:
             assert 0. < self.min_margin < .60
             assert veh.paper == 'torn' and math.hypot(*veh.cross[1:]) < .15 and veh.max_past > .6
         else:
-            assert self.sent == ['t', 'n\n', 'y\n', 'l']
+            assert self.sent == ['t', 'n\n', 'y\n', 'j']
             assert 'hold' in segs and 'dash' not in segs and veh.cross is None
             assert abs(along - 3.) < .15

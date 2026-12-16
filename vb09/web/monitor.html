@@ -340,7 +340,7 @@
     <div class="callout"><b>飞行脚本只能在笔记本上新开的「普通」SSH 窗口里运行。</b>
       tmux / screen / VSCode 内置终端 / 后台运行都会被脚本直接拒绝 ——
       这些终端在 SSH 断开后不会让脚本收到 EOF，断连自动降落就失效了。<code>--dry-run</code> 不受限制。</div>
-    <div class="callout w"><b>RC 的急停开关是坏的。</b>飞行中的人工通道只有键盘（<kbd>X</kbd> 停桨 / <kbd>L</kbd> 降落）和 QGC。</div>
+    <div class="callout w">起飞前核对遥控器接管功能。飞行终端中 <kbd>J</kbd> 用于手动段正常降落，<kbd>L</kbd> 请求 PX4 紧急降落。</div>
     <div class="callout i"><b>飞行由普通 SSH 终端启动。</b>网页用于配置档案、生成启动脚本和查看飞行状态。</div>
   </div>
 
@@ -461,7 +461,7 @@
       （WASD 平移 / R F 升降 / Q E 转向 / 空格悬停，把飞机开到想起跑的地方）→ <b>按 T</b> 找环 → 规划 →
       摆到起跑点 → 取样锁定 → <b>在飞行终端按 G</b> 冲刺 → 刹停 → 原地降落。
       起跑点是动态的：离环在 [最小助跑, <code>run_max</code>] 之间就地起跑，近了后退、远了前进。
-      冲刺前锁不住 / 不可行 / 没按 G，或者按 <b>M</b> / 任一方向键 → 回手动段，可以再按 T；L = 降落。
+      冲刺前锁不住 / 不可行 / 没按 G，或者按 <b>M</b> / 任一方向键 → 回手动段，可以再按 T 或按 J 正常降落。
       冲刺中只有 X（停桨）立即生效，L / 断连等刹停后再降。
       测试顺序：<code>set.GATE_SHADOW = True</code>（影子：不摆位不冲刺）→ <code>set.GATE_VIRTUAL_OFFSET = 2.0</code>
       （虚拟环：真冲刺，停在纸前）→ 正式。视觉链路用 <code>python3 run_vision.py gate_gcs</code>（模式必须写）。
@@ -524,7 +524,8 @@
         <tr><td><kbd>T</kbd></td><td>开始找环 / 规划</td><td class="muted">—</td><td class="muted">—</td></tr>
         <tr><td><kbd>M</kbd></td><td class="muted">—</td><td>不冲了，回手动段</td><td class="muted">无效</td></tr>
         <tr><td><kbd>G</kbd> / <kbd>Y</kbd></td><td class="muted">—</td><td>确认冲刺（降速了只认 Y）</td><td class="muted">—</td></tr>
-        <tr><td><kbd>L</kbd></td><td>就地降落</td><td>就地降落</td><td>记下，刹停后再降</td></tr>
+        <tr><td><kbd>J</kbd></td><td>按档案正常降落</td><td colspan="2" class="muted">无效</td></tr>
+        <tr><td><kbd>L</kbd></td><td colspan="2">请求 PX4 紧急降落，连按不会切回正常下降</td><td>记下，冲刺和制动结束后再交接</td></tr>
         <tr><td><kbd>X</kbd></td><td colspan="3"><b class="bad">紧急停桨（空中也会立刻停 = 掉下来），最后手段</b></td></tr>
       </tbody>
     </table>
@@ -540,8 +541,8 @@
     <table>
       <thead><tr><th style="width:200px">情况</th><th>做法</th></tr></thead>
       <tbody>
-        <tr><td>想马上降下来</td><td>按 <kbd>L</kbd>（就地缓降 → AUTO.LAND）</td></tr>
-        <tr><td>姿态失控 / 要撞人撞物</td><td>按 <kbd>X</kbd>：立即停桨，飞机会掉下来</td></tr>
+        <tr><td>需要紧急降落</td><td>按 <kbd>L</kbd> 请求 PX4 AUTO.LAND，检查模式是否确认。冲刺和制动期间推迟交接。</td></tr>
+        <tr><td>存在碰撞危险</td><td>优先由飞手接管避险。<kbd>L</kbd> 不能保证立即刹停。<kbd>X</kbd> 会立即停桨，飞机会掉下来</td></tr>
         <tr><td>键盘没反应 / SSH 卡死</td><td>QGC 切 Land，必要时 QGC Kill</td></tr>
         <tr><td>用 QGC / 遥控切走了模式</td><td>脚本进入「飞手接管」：不再切模式、不停桨，只发原地悬停设定点，等你把飞机降下来上锁后自己退出。
           此时只有 <kbd>X</kbd> 还有效；<kbd>Ctrl</kbd>+<kbd>C</kbd> 只退出脚本、不动电机。
