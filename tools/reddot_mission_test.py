@@ -505,7 +505,10 @@ def main():
         if args.strict or 'AssertionError:' not in detail:
             ok = False
     if not args.quick:
-        with ThreadPoolExecutor(max_workers=len(SCENARIOS)) as pool:
+        # 各场景按墙钟生成双目帧。限制并发，避免 CI 上的图像处理积压使观测过期。
+        workers = min(3, os.cpu_count() or 1)
+        print('闭环场景 %d 个，最多 %d 个并行' % (len(SCENARIOS), workers), flush=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(run_scenario, SCENARIOS))
         print('闭环场景通过 %d/%d' % (sum(results), len(results)))
         ok = all(results) and ok
