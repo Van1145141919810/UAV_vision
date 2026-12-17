@@ -43,4 +43,10 @@ for pat in "roslaunch ego_planner" "roslaunch geometric_controller" "roslaunch g
 done
 
 if uav_window_exists "main"; then
-    echo "[uav] 窗口 'main' 已存在（session: ${UAV_SESSION
+    echo "[uav] 窗口 'main' 已存在（session: ${UAV_SESSION}），不做任何操作。"
+    exit 0
+fi
+
+uav_prompt_var PROJ_DIR "项目路径" "$DEFAULT_PROJ_DIR"
+PROJ_DIR="$(uav_expand_path "$PROJ_DIR")"
+uav_launch_window "main" "$PROJ_DIR" || true
