@@ -108,6 +108,11 @@ function applyTaskFilter() {
     f.classList.toggle("other-task", offTask);
     if (offMode && el && el.value !== "") hiddenSet.push(k);
   }
+  const immediate = document.querySelector('[data-k="agl_recovery"]')?.value === "直接处置";
+  for (const name of ["agl_wait_s", "agl_reacquire_s"]) {
+    const field = document.querySelector(`.f[data-f="${name}"]`);
+    if (field) field.hidden = immediate;
+  }
   for (const fs of $$("#cfg-form fieldset")) fs.hidden = ![...fs.querySelectorAll(".f")].some(f => !f.hidden);
   const adv = $("#cfg-adv");
   if (adv) {
@@ -326,6 +331,19 @@ let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重�
 function previewNotices(r) {
   const notes = ["仅做静态校验（dry-run），未执行实机预检。"];
   if (r.monitor_mode === "fake") notes.push("监控服务使用模拟数据。");
+  const p = r.params || {}, cfg = r.launcher_height_sources || r.height_sources;
+  const cm = v => Number((100 * v).toPrecision(6));
+  if ((r.ok || r.exit_code === 0) && Number.isFinite(p.STATIC_XY_STD_MAX) && Number.isFinite(p.STATIC_Z_STD_MAX))
+    notes.push(`本档案静置标准差上限 XY ${cm(p.STATIC_XY_STD_MAX)} cm，Z ${cm(p.STATIC_Z_STD_MAX)} cm。`);
+  if (cfg?.tfmini_config) {
+    const range = cfg.min_cm == null ? "" : `（${cfg.min_cm}–${cfg.max_cm} cm）`;
+    notes.push(`TFmini ${cfg.tfmini_default ? "默认文件" : "启动指定文件"} ${cfg.tfmini_config}${range}，未核实运行中的节点。`);
+  }
+  if (cfg?.clearance_config) {
+    const limits = cfg.control_limits_m ? `，控制范围 ${cfg.control_limits_m.join("–")} m` : "";
+    const ground = cfg.ground_slant_limits_m ? `，静置斜距 ${cfg.ground_slant_limits_m.join("–")} m` : "";
+    notes.push(`净空来源 ${cfg.clearance_config}，可靠斜距下限 ${cfg.reliable_min_m} m${limits}${ground}。`);
+  }
   const sources = new Set([r.clearance_source, r.launcher_clearance_source]);
   if (sources.has("yaml")) notes.push("净空配置来自本地 YAML，未核实 ROS 实时参数。");
   if (sources.has("ros")) notes.push("净空配置读取自 ROS 参数。");
@@ -409,6 +427,10 @@ function renderPreview(r) {
     const row = (k, val) => `<dt>${k}</dt><dd class="num">${val}</dd>`;
     const hc = d.height_protection;
     const heightRows = hc ? [
+      row("手动 / 巡逻 / 定点停靠", [hc.agl_manual, hc.agl_patrol, hc.agl_dock].map(v => esc(v || "—")).join(" / ")),
+      [hc.agl_manual, hc.agl_patrol, hc.agl_dock].includes("激光定高")
+        ? row("地面 / 垂直限速", `${esc(hc.agl_surface)} / ${fx(hc.agl_cruise_vz, 2)} m/s`)
+          + row("断流处理", esc(laserRecoveryText(hc))) : "",
       row("飞行净空保护", esc(hc.agl_mode)),
       row("飞行净空下限 / 上限", ["min", "max"].map(side =>
         hc[`agl_${side}_enable`] === "启用" ? `${fx(hc[`agl_${side}_m`], 2)} m` : "关").join(" / ")),

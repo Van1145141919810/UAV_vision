@@ -68,6 +68,8 @@ class GroundClearanceObservation:
     valid: bool = False
     reason: str = 'no_range'
     beam_down_cos: Optional[float] = None
+    paired_attitude_age_s: Optional[float] = None
+    latest_attitude_age_s: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,7 @@ class _AttitudeSample:
 
 
 class GroundClearance:
-    """按消息时间选最近姿态，同时用接收时的单调时钟判断断流。"""
+    """按测距时间匹配姿态。两侧有相邻样本时插值机体系的竖直方向。"""
 
     def __init__(self, config, *, clock=time.monotonic):
         self._config = config
@@ -120,6 +122,20 @@ class GroundClearance:
                 self._attitudes.clear()
             self._attitudes.append(sample)
 
+    def _gap_reason(self, latest, now_s, age, reason):
+        """只有当前姿态可用时才把失效归为测距缺口。绝不拿新姿态投影旧测距。"""
+        if latest is None:
+            return reason
+        if latest.stamp_s - now_s > self._config.max_attitude_skew_s:
+            return 'attitude_skew'
+        if age > self._config.max_sample_age_s:
+            return 'stale_attitude'
+        if latest.up_in_body is None:
+            return 'invalid_attitude'
+        if -vdot(latest.up_in_body, self._beam_in_body) < self._min_down_cos:
+            return 'beam_tilt'
+        return reason
+
     def snapshot(self, now_s):
         """返回机体参考点与落点的垂直距离，失效时保留诊断字段。"""
         with self._lock:
@@ -133,35 +149,68 @@ class GroundClearance:
         clock_valid = math.isfinite(now_s) and now_s > 0
         if clock_valid and sample.stamp_s is not None:
             age_s = max(age_s, now_s - sample.stamp_s)
+        latest = attitudes[-1] if attitudes else None
+        latest_age = (max(0., now_s - latest.stamp_s, now_monotonic - latest.received_s)
+                      if latest is not None and clock_valid else None)
         observation = GroundClearanceObservation(
             stamp_s=sample.stamp_s, slant_m=sample.slant_m, age_s=age_s,
+            latest_attitude_age_s=latest_age,
         )
         if sample.reason is not None:
-            return replace(observation, reason=sample.reason)
+            reason = sample.reason
+            if reason == 'invalid_range' and clock_valid:
+                reason = self._gap_reason(latest, now_s, latest_age, reason)
+            return replace(observation, reason=reason)
 
         max_age = self._config.max_sample_age_s
         max_skew = self._config.max_attitude_skew_s
         if not clock_valid or sample.stamp_s - now_s > max_skew:
             return replace(observation, reason='invalid_range_stamp')
         if age_s > max_age:
-            return replace(observation, reason='stale_range')
+            return replace(observation, reason=self._gap_reason(latest, now_s, latest_age, 'stale_range'))
         if not attitudes:
             return replace(observation, reason='no_attitude')
 
-        attitude = min(attitudes, key=lambda item: abs(item.stamp_s - sample.stamp_s))
+        index = min(range(len(attitudes)), key=lambda i: abs(attitudes[i].stamp_s - sample.stamp_s))
+        attitude = attitudes[index]
         skew_s = abs(attitude.stamp_s - sample.stamp_s)
-        observation = replace(observation, attitude_skew_s=skew_s)
+        paired_age = max(0., now_s - attitude.stamp_s, now_monotonic - attitude.received_s)
+        observation = replace(observation, attitude_skew_s=skew_s, paired_attitude_age_s=paired_age)
         if skew_s > max_skew or attitude.stamp_s - now_s > max_skew:
             return replace(observation, reason='attitude_skew')
-        if max(now_s - attitude.stamp_s, now_monotonic - attitude.received_s) > max_age:
+        if paired_age > max_age:
+            # 0040：测距还差数毫秒过期，配对帧先过期。若仅接收时钟老化或
+            # 最新姿态未越过测距时刻，仍按姿态异常处理。
+            if (now_s - attitude.stamp_s > max_age and latest.stamp_s > sample.stamp_s
+                    and attitude.up_in_body is not None):
+                if -vdot(attitude.up_in_body, self._beam_in_body) < self._min_down_cos:
+                    return replace(observation, reason='beam_tilt')
+                return replace(observation, reason=self._gap_reason(latest, now_s, latest_age, 'stale_range'))
             return replace(observation, reason='stale_attitude')
         if attitude.up_in_body is None:
             return replace(observation, reason='invalid_attitude')
 
-        down_cos = -vdot(attitude.up_in_body, self._beam_in_body)
+        up = attitude.up_in_body
+        # 仅投影竖直分量。插值单位向量可跨越偏航 ±π，避免直接平均欧拉角。
+        # 仅有单侧数据时沿用最近帧，不等待将来的姿态，也不外推。
+        other_index = index + (1 if attitude.stamp_s < sample.stamp_s else -1)
+        if skew_s > 0 and 0 <= other_index < len(attitudes):
+            other = attitudes[other_index]
+            dt = other.stamp_s - attitude.stamp_s
+            if (0 < abs(dt) <= max_skew and other.stamp_s - now_s <= max_skew
+                    and max(now_s - other.stamp_s, now_monotonic - other.received_s) <= max_age
+                    and other.up_in_body is not None):
+                fraction = (sample.stamp_s - attitude.stamp_s) / dt
+                if 0 < fraction < 1:
+                    if vdot(up, other.up_in_body) < math.cos(math.radians(12)):
+                        return replace(observation, reason='invalid_attitude')
+                    direction = tuple(a + fraction * (b - a) for a, b in zip(up, other.up_in_body))
+                    norm = math.hypot(*direction)
+                    up = tuple(x / norm for x in direction)
+        down_cos = -vdot(up, self._beam_in_body)
         if down_cos < self._min_down_cos:
             return replace(observation, reason='beam_tilt')
-        sensor_up_m = vdot(attitude.up_in_body, self._config.sensor_offset_flu_m)
+        sensor_up_m = vdot(up, self._config.sensor_offset_flu_m)
         clearance_m = sample.slant_m * down_cos - sensor_up_m
         if not math.isfinite(clearance_m) or clearance_m <= 0:
             return replace(observation, reason='invalid_clearance')

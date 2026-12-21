@@ -144,6 +144,22 @@ def panel_rows(t):
         tone, title = "bad", "离地保护 · 任务暂停"
     elif phase == "gate":
         tone, title, keys = _task(t, F.operator_hint)
+        laser = latest.get("laser_hold") or {}
+        if laser.get("fault"):
+            tone, title = "bad", "激光失效 · " + laser["fault"]
+            if seg == "manual":
+                keys = ["局部 Z 手动 · 自动任务已停", "WASD 移动  R/F 升降  J 正常降落"]
+        elif laser.get("paused"):
+            action = "激光恢复原高度" if laser.get("restoring") else "局部位置保持"
+            tone, title = "warn", action + " · 剩 " + _number(laser.get("remaining_s"), "s")
+            detail = ("目标净空 " + _number(laser.get("target_m"), "m")
+                      if laser.get("restoring") else laser["reason"])
+            keys = [detail + " · 暂停期间确认无效"]
+        elif laser.get("stage"):
+            if laser.get("reason") == "正常":
+                title += " · 激光定高 " + _number(laser.get("target_m"), "m")
+            else:
+                tone, title = "warn", laser.get("reason", "激光检查") + " · " + title
     else:
         title = "起飞爬升" if phase == "takeoff" else "正常下降"
         if decision.get("state") in ("laser_takeoff", "laser_landing"):

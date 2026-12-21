@@ -137,6 +137,8 @@ def phase_takeoff():
         timeout = f"等待离地 {liftoff_wait:g} s + 离地后爬升 {climb_budget:g} s"
         t_end_budget = liftoff_wait + climb_budget
     speed = f"爬升限速 {F.height.config.takeoff_vz_max:g} m/s。" if managed else ""
+    if laser:
+        speed += "接近目标时按剩余净空提前减速。"
     rospy.loginfo(f"[起飞] 以{mode}为高度参照，在起飞点上方升高 {C.TAKEOFF_HEIGHT:g} m。"
                   f"{speed}{timeout}。")
     if not managed:
@@ -196,7 +198,9 @@ def phase_takeoff():
                 if decision.state == "takeoff_reached":
                     z = F.height.takeoff_z()
                     x, y = F.tele.xy()
-                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW)
+                    cfg = F.height.config
+                    ref = ("manual", z - C.TAKEOFF_HEIGHT) if cfg.laser_takeoff and cfg.primary_for("manual") else None
+                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW, laser_ref=ref)
                     F.in_air[0] = True
                     rospy.loginfo(f"[起飞] {mode}起飞已到达目标高度。")
                     return z
@@ -331,7 +335,7 @@ def confirm_auto_land(set_mode, *, poll_keys=None):
 
     def finish(result):
         F.landing_handoff[0] = result
-        if F.height is not None and F.height.config.active:
+        if F.height is not None and F.height.config.requires_range:
             F.height.handoff_result(result)
         if result == "confirmed":
             rospy.loginfo("[auto_land] 飞控已确认 AUTO.LAND，触地上锁待核实")
@@ -339,7 +343,7 @@ def confirm_auto_land(set_mode, *, poll_keys=None):
             rospy.logerr("[auto_land] PX4 接管未确认")
         return result == "confirmed"
 
-    if F.height is not None and F.height.config.active:
+    if F.height is not None and F.height.config.requires_range:
         F.height.hold_for_handoff("auto_land")
     if poll_keys is not None:
         poll_keys()

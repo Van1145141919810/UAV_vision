@@ -8,6 +8,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
   SetpointState  三种发布模式 (速度 / 定高 / 轨迹) 和 PositionTarget 组包
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
+from collections import deque
 import errno
 import math
 import os
@@ -21,13 +22,54 @@ from mavros_msgs.msg import PositionTarget
 from vb09.common import geom
 from vb09.flight import config as C
 from vb09.flight.ctx import F
-from vb09.flight.height_policy import Estimate
+from vb09.flight.height_policy import Estimate, VinsHeight
 
 
 # =============================================================================
 
 # ==============================   Telemetry   ================================
 # =============================================================================
+class _HeightWindow:
+    """仅在同一连续段内按测距时间插值。由 Telemetry 的锁保护。"""
+
+    def __init__(self):
+        self.samples = deque(maxlen=64)
+        self.epoch = 0
+
+    def add(self, stamp, z, received, *, vision=False):
+        valid = (z is not None and math.isfinite(z) and 0. < stamp < math.inf
+                 and -.05 <= received - stamp <= .35)
+        if self.samples:
+            last, height, recv = self.samples[-1]
+            dt = stamp - last
+            continuous = valid and 0. < dt <= .35 and 0. <= received - recv <= .35
+            if continuous and vision:
+                # 低频 VINS 在持续爬升时相邻位移本来就大。用前两帧速度预测，
+                # 保留原有残差窗口，不用当前可疑跳变本身估计速度。
+                predicted = 0.
+                if len(self.samples) >= 2:
+                    before, previous_z, _ = self.samples[-2]
+                    predicted = (height - previous_z) * dt / (last - before)
+                continuous = min(abs(z - height), abs(z - height - predicted)) <= .10 + .8 * dt
+            if not continuous:
+                self.samples.clear()
+                self.epoch += 1
+        if valid:
+            self.samples.append((stamp, z, received))
+
+    def at(self, stamp):
+        if not self.samples or stamp is None or not self.samples[0][0] <= stamp <= self.samples[-1][0]:
+            return None
+        right_t, right_z, _ = self.samples[-1]
+        for t, z, _ in reversed(self.samples):
+            if t == stamp:
+                return z
+            if t < stamp:
+                return z + (right_z - z) * (stamp - t) / (right_t - t)
+            right_t, right_z = t, z
+        return None
+
+
 class Telemetry:
     """mavros/VINS 遥测汇聚。所有 setter 由 ROS 回调线程调用，必须极快。"""
 
@@ -38,6 +80,8 @@ class Telemetry:
         self.pose = None
         self.pose_time = None
         self.pose_stamp_prev = None
+        self._local_heights = _HeightWindow()
+        self._vision_heights = _HeightWindow()
         self.velocity = None
         self.velocity_time = None
         self.battery = None
@@ -47,6 +91,8 @@ class Telemetry:
         # 诊断
         self.vins_odom = None
         self.vins_odom_time = None
+        self._vins_height = None
+        self._vins_epoch = 0
         self.estimator_status = None
         self.estimator_time = None
         self.extended_state = None
@@ -87,6 +133,7 @@ class Telemetry:
             self.pose_stamp_prev = m.header.stamp
 
             z = m.pose.position.z
+            self._local_heights.add(m.header.stamp.to_sec(), z, self.pose_time.to_sec())
             if self._z_filt is None:
                 self._z_filt = z
             else:
@@ -138,10 +185,42 @@ class Telemetry:
         with self._lock:
             self.target_local = m
 
-    def set_vins_odom(self, m):
+    def takeoff_sample(self, stamp):
         with self._lock:
+            return (self._local_heights.at(stamp), self._vision_heights.at(stamp),
+                    (self._local_heights.epoch, self._vision_heights.epoch))
+
+    def set_vins_odom(self, m):
+        received = rospy.Time.now().to_sec()
+        z = None
+        if getattr(m.header, "frame_id", "").lstrip("/") == "world" and hasattr(m, "pose"):
+            z = m.pose.pose.position.z
+        with self._lock:
+            self._vision_heights.add(m.header.stamp.to_sec(), z, received, vision=True)
             self.vins_odom = m
-            self.vins_odom_time = rospy.Time.now()
+            now = rospy.Time.now()
+            self._record_vins_height(m, now)
+            self.vins_odom_time = now
+
+    def _record_vins_height(self, m, now):
+        # 复核用的原始 Z 必须来自连续的 VINS-Fusion 世界系。异常只撤销这份证据，
+        # 不修改原有的导航新鲜度、PX4 估计状态和坐标重置计数。
+        previous = self._vins_height
+        stamp = m.header.stamp.to_sec()
+        z = m.pose.pose.position.z if hasattr(m, "pose") else None
+        age = C.LaserRecovery.VINS_AGE_S
+        if (getattr(m.header, "frame_id", "").lstrip("/") != "world"
+                or z is None or not math.isfinite(z) or not 0 < stamp < math.inf
+                or not -.05 <= now.to_sec() - stamp <= age):
+            self._vins_height = None
+            self._vins_epoch += 1
+            return
+        if previous is not None:
+            dt = stamp - previous.stamp_s
+            if (not 0 < dt <= age or not 0 <= (now - self.vins_odom_time).to_sec() <= age
+                    or abs(z - previous.z) > .10 + .8 * dt):
+                self._vins_epoch += 1
+        self._vins_height = VinsHeight(stamp, z, self._vins_epoch)
 
     def set_estimator_status(self, m):
         with self._lock:
@@ -168,7 +247,12 @@ class Telemetry:
                      and not status.const_pos_mode_status_flag)
             and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
         )
-        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count)
+        vins = self._vins_height
+        if vins is not None and not (
+                -.05 <= now.to_sec() - vins.stamp_s <= C.LaserRecovery.VINS_AGE_S
+                and -.05 <= (now - self.vins_odom_time).to_sec() <= C.LaserRecovery.VINS_AGE_S):
+            vins = None
+        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count, vins)
 
     def height_estimate(self, now):
         """汇合 MAVROS 估计状态、局部位姿与 ENU 速度。"""
@@ -336,6 +420,7 @@ class SetpointState:
         self.yaw = 0.0
         self.yaw_rate = 0.0
         self.vz_ff = None
+        self.laser_ref = None
         self.sampler = None           # MODE_TRAJ: f(t) → ((px,py,pz), (vx,vy,vz), (ax,ay,az))
         self.t0 = 0.0
         self.acc_ff = True
@@ -367,7 +452,7 @@ class SetpointState:
             self.yaw_rate = yaw_rate
 
     def set_zhold_mode(self, x_target, y_target, z_target, yaw,
-                       vx_ff=0.0, vy_ff=0.0, vz_ff=None):
+                       vx_ff=0.0, vy_ff=0.0, vz_ff=None, *, laser_ref=None):
         with self._lock:
             self.mode = self.MODE_ZHOLD
             self.px, self.py, self.pz = x_target, y_target, z_target
@@ -375,6 +460,7 @@ class SetpointState:
             self.vz = vz_ff if vz_ff is not None else 0.0
             self.ax = self.ay = self.az = 0.0
             self.vz_ff = vz_ff
+            self.laser_ref = laser_ref
             self.yaw = yaw
             self.sampler = None
 
@@ -383,7 +469,7 @@ class SetpointState:
         with self._lock:
             return self.pz if self.mode in (self.MODE_ZHOLD, self.MODE_TRAJ) else None
 
-    def build_msg(self, with_mode=False):
+    def build_msg(self, with_mode=False, *, with_reference=False):
         with self._lock:
             msg = PositionTarget()
             msg.header.stamp = rospy.Time.now()
@@ -432,6 +518,9 @@ class SetpointState:
                 msg.velocity.x = self.vx
                 msg.velocity.y = self.vy
                 msg.yaw = self.yaw
+            if with_reference:
+                ref = self.laser_ref if self.mode == self.MODE_ZHOLD and self.vz_ff is None else None
+                return msg, self.MODE_NAMES.get(self.mode, "?"), ref
             return (msg, self.MODE_NAMES.get(self.mode, "?")) if with_mode else msg
 
 

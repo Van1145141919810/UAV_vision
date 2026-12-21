@@ -32,10 +32,19 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash")
+dropouts = None
+drift = scenario == "patrol_dot20_laser_drift"
+if drift:
+    from laser_dropout import DriftDropout
+    dropouts = DriftDropout()
+if scenario in ("patrol_dot20_laser_resume", "patrol_dot20_laser_timeout"):
+    from laser_dropout import Dropouts
+    dropouts = Dropouts(timeout=scenario.endswith("_timeout"))
+laser_primary = dropouts is not None or scenario in ("patrol_dot20_laser_dock", "patrol_dot20_laser_dash")
+dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash", "patrol_dot20_laser_dash")
 dot20_height = scenario == "patrol_dot20_dock_height"
 dot20_follow = scenario in ("patrol_dot20_follow", "patrol_dot20_follow_loss")
-dot20 = dot20_dash or dot20_height or dot20_follow or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
+dot20 = laser_primary or dot20_dash or dot20_height or dot20_follow or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
 if dot20:
     import dot20 as fixture
 patrol = dot20 or scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
@@ -50,7 +59,7 @@ LAND_KEYS = {
     "takeoff_l": ("lll",), "dash_l": ("ll",),
 }
 manual_land = scenario in LAND_KEYS
-height_active = dot20_height or height_local or scenario in (
+height_active = laser_primary or dot20_height or height_local or scenario in (
     "dock_height", "dock_height_blind", "dock_height_land_refused") or (
     manual_land and "_height_" in scenario)
 if dot20 or height_active or manual_land:
@@ -85,7 +94,7 @@ if scenario == "oblique":
     N = unit([-1.0, -0.6, 0.0])            # 斜 31°: 进入方向会被限到 20°
 if dot20:
     C = fixture.CENTER.tolist()
-    face_yaw = {"patrol_dot20_dash": 70, "patrol_dot20_side_dash": 115}.get(scenario, 25)
+    face_yaw = {"patrol_dot20_dash": 70, "patrol_dot20_laser_dash": 70, "patrol_dot20_side_dash": 115}.get(scenario, 25)
     N = (-fixture.direction(face_yaw)).tolist()
 d_ = [-N[0], -N[1], -N[2]]                 # 靶面轴: right = normalize(d × z), up = right × d
 RIGHT = unit([d_[1], -d_[0], 0.0])
@@ -115,7 +124,13 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
         f.write("mode=停靠\ndock_hold=12\ndock_follow=跟随红点\n")
     elif scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
-    if height_active:
+    if dropouts:
+        f.write("agl_takeoff=激光辅助\nagl_landing=激光辅助\nagl_manual=激光定高\n"
+                "agl_patrol=激光定高\nagl_dock=激光定高\nagl_surface=短草地\n"
+                "agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\n")
+    elif laser_primary:
+        f.write("agl_primary=全局\nagl_surface=短草地\n")
+    elif height_active:
         f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
         if not height_local:
             f.write("agl_landing=激光辅助\n")
@@ -126,6 +141,8 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5,
                         turn_rate_deg_s=25, scan_step_deg=45, dwell_s=1.5,
                         waypoints=[dict(id="P1", x_m=1.2, y_m=0., z_m=1.5)])
+            if laser_primary and not dot20_dash:
+                plan["waypoints"][0]["z_m"] = 1.70
         elif scenario == "patrol_fast":
             plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=2.0,
                         turn_rate_deg_s=45, scan_step_deg=90, dwell_s=0.5,
@@ -171,6 +188,7 @@ class Vehicle(object):
         self.max_tilt = 0.0
         self.disarm_air = False
         self.land_requests = 0
+        self.bias = self.bias_rate = self.tilt_x = self.tilt_y = 0.
         self.log = []
 
     def on_sp(self, m):
@@ -178,6 +196,8 @@ class Vehicle(object):
             self.sp, self.sp_t = m, time.time()
 
     def step(self, dt):
+        if drift:
+            self.bias, self.bias_rate, self.tilt_x, self.tilt_y = dropouts.disturbance()
         with self.lock:
             sp, fresh = self.sp, time.time() - self.sp_t < 0.5
         a_cmd = [0.0, 0.0, 0.0]
@@ -191,6 +211,8 @@ class Vehicle(object):
                                                     sp.acceleration_or_force.z]
             vc = [vff[i] + (0.0 if tm & (1 << i) else self.KP * (pos[i] - self.p[i]))
                   for i in range(3)]
+            if drift:
+                vc[2] -= self.bias_rate + (0. if tm & 4 else self.KP * self.bias)
             a_cmd = [aff[i] + self.KV * (vc[i] - self.v[i]) for i in range(3)]
             if not tm & 1024:
                 e = math.atan2(math.sin(sp.yaw - self.yaw), math.cos(sp.yaw - self.yaw))
@@ -249,7 +271,7 @@ class Vehicle(object):
             self.max_tilt = max(self.max_tilt, math.degrees(tilt))
 
     def quat(self):
-        ah = [self.a[0], self.a[1], 0.0]
+        ah = [self.a[0] + G * self.tilt_x, self.a[1] + G * self.tilt_y, 0.0]
         n = math.hypot(ah[0], ah[1])
         th = math.atan(n / G)
         k = [-ah[1] / n, ah[0] / n, 0.0] if n > 1e-6 else [1.0, 0.0, 0.0]   # z × a_h
@@ -301,7 +323,7 @@ def command(**kw):
 PARAMS = {"COM_OBL_ACT": ("i", 2), "MPC_TILTMAX_AIR": ("r", 25.0), "MPC_XY_VEL_MAX": ("r", 5.0)}
 if height_active:
     PARAMS.update(COM_OBL_ACT=("i", 0), COM_OBL_RC_ACT=("i", 4), COM_OF_LOSS_T=("r", 1.0),
-                  EKF2_HGT_MODE=("i", 3), EKF2_RNG_AID=("i", 0), MPC_ALT_MODE=("i", 0))
+                  EKF2_HGT_MODE=("i", 0 if drift else 3), EKF2_RNG_AID=("i", 0), MPC_ALT_MODE=("i", 0))
 
 
 def param_get(param_id=""):
@@ -331,7 +353,9 @@ if manual_land:
 def on_telemetry(m):
     data = json.loads(m.data)
     telem.append(data)
-    if dot20:
+    if dropouts:
+        dropouts.operator(data, scene, veh)
+    elif dot20:
         scene.operator(data, veh)
     if manual_land:
         seg = (data.get("gate") or {}).get("seg")
@@ -436,6 +460,9 @@ def sim_loop():
         now = time.time()
         k += 1
         q = veh.quat()
+        if drift:
+            dropouts.sense(k, now, q, ground_clearance + veh.p[2])
+            veh.max_tilt = max(veh.max_tilt, dropouts.peak_tilt)
         veh.hist.append((now, list(veh.p), veh.yaw))
         if len(veh.hist) > 2000:
             del veh.hist[:1000]
@@ -444,7 +471,7 @@ def sim_loop():
             m.header.stamp = rospy.Time(now)
             m.pose.position.x, m.pose.position.y, m.pose.position.z = (
                 veh.p[0] + random.gauss(0, 0.001), veh.p[1] + random.gauss(0, 0.001),
-                veh.p[2] + random.gauss(0, 0.001))
+                veh.p[2] + veh.bias + random.gauss(0, 0.001))
             (m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z,
              m.pose.orientation.w) = q
             rospy._pub("/mavros/local_position/pose", m)
@@ -452,11 +479,13 @@ def sim_loop():
             if height_active or patrol:
                 t.header.stamp = m.header.stamp
             t.twist.linear.x, t.twist.linear.y, t.twist.linear.z = veh.v
+            t.twist.linear.z += veh.bias_rate
             rospy._pub("/mavros/local_position/velocity_local", t)
         vins_lost = scenario == "patrol_nav_loss" and (veh.p[0] > 0.35 or vins_lost)
         if k % 20 == 0 and not vins_lost:                  # 10Hz vins
             o = Odometry()
             o.header.stamp = rospy.Time(now)
+            o.header.frame_id = "world"
             o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = veh.p
             rospy._pub("/vins_estimator/odometry", o)
         if k % 40 == 0:
@@ -540,7 +569,15 @@ if height_active:
     ground_slant = ground_clearance - sensor_offset
 
     def simulated_clearance():
+        if drift:
+            return dropouts.sensor.snapshot(rospy.Time.now().to_sec())
+        if dropouts and time.monotonic() < dropouts.until:
+            return GroundClearanceObservation(reason="stale_range")
         clearance = ground_clearance + veh.p[2]
+        if dropouts and time.monotonic() < dropouts.false_until:
+            clearance += .35
+        if laser_primary and F.sub_mode_ref[0] in ("commit", "dash", "brake"):
+            clearance = .30  # 纸张/下沿进入下视光路，不能改写轨迹。
         slant = clearance - sensor_offset
         if height_blind and slant < .10:
             # 注入会通过协议门限的盲区假值。
@@ -568,6 +605,11 @@ if os.environ.get("SIM_WEB_SEL"):                 # 手动测试: 起飞前网�
     threading.Thread(target=_web_sel, daemon=True).start()
 t_start = time.time()
 rc = S.main()
+if dropouts and dropouts.timeout:
+    # 故障退出只等到飞控确认接管。继续运行模拟机，另外检查自动降落到触地上锁。
+    until = time.monotonic() + 6.
+    while veh.armed and veh.mode == "AUTO.LAND" and time.monotonic() < until:
+        time.sleep(.02)
 rospy.signal_shutdown("done")
 if manual_land:
     os.close(terminal)
@@ -674,6 +716,28 @@ if height_active:
     print("高度状态 %s · AUTO.LAND 请求次数 %d · 交接 %s" %
           (", ".join(sorted(states)), veh.land_requests, F.landing_handoff[0]))
     assert {"laser_takeoff", "takeoff_reached"} <= states
+    if dropouts:
+        dropouts.verify(height_frames)
+        if dropouts.timeout:
+            assert rc != 0 and veh.land_requests == 1 and veh.mode == "AUTO.LAND"
+            assert F.landing_handoff[0] == "confirmed" and not veh.disarm_air
+            assert not veh.armed and veh.p[2] < .05, "模拟飞控接管后未触地上锁"
+            assert "patrol_review" not in segs and "hold" not in segs and not scene.bound
+            print("持续断流按期结束巡逻，仅交接 PX4 一次")
+            sys.exit(0)
+    if laser_primary:
+        flying = [r for r in height_frames if r["effective"]["mode"] == "LASER_VZ"]
+        stages = {r["laser_hold"]["stage"] for r in flying}
+        assert {"manual", "patrol"} <= stages and ("dock" in stages) == (not dot20_dash), stages
+        assert all(r["effective"]["pz"] is None and r["effective"]["vx"] == r["requested"]["vx"]
+                   and r["effective"]["vy"] == r["requested"]["vy"] for r in flying)
+        assert not any(r["segment"] in ("wait", "align", "commit", "dash", "brake") for r in flying)
+        assert not any(r["laser_hold"]["fault"] for r in height_frames)
+        if not dot20_dash:
+            review = [r["laser_hold"] for r in flying if r["segment"] == "patrol_review"]
+            assert review and abs(review[-1]["filtered_m"] - 1.88) < .07, review[-1:]
+            assert any(r["effective"]["vz"] > .05 for r in flying if r["segment"] == "patrol_transit")
+        print("激光主高度阶段", sorted(stages), "发布帧数", len(flying))
     if manual_land and "l" in batches[0].lower():
         assert "laser_landing" not in states and "land_handoff" not in states
     elif manual_land or dot20_height:
@@ -711,6 +775,15 @@ if patrol:
     assert veh.land_requests == 1 and not veh.armed and not veh.disarm_air
     if dot20:
         scene.verify(veh, telem, segs, dot20_dash)
+        if dropouts:
+            handoff = next(p for p in progress if p["state"] == "patrol_handoff")
+            summary = handoff["summary"]
+            assert (handoff["waypoint_id"], handoff["sector_index"]) == ("P1", 2)
+            assert summary["completed_sectors"] == 1 and summary["review_count"] == (2 if drift else 3), summary
+            if drift:
+                assert 5. < summary["laser_wait_s"] < 10., summary
+            else:
+                assert 5.5 < summary["laser_wait_s"] < 9., summary
         assert rc == 0, rc
     elif scenario == "patrol_handoff_dock":
         assert any(p["state"] == "patrol_review" for p in progress), "没有进入人工确认阶段"

@@ -264,6 +264,7 @@ class Hold(Step):
     def run(self, ctx, lock):
         if C.GATE_DOCK_FOLLOW and ctx.gate_in.tracked:
             return _follow(ctx, lock)
+        ctx.begin_fixed_dock()
         S = getattr(lock, "standoff", None) or ctx.pos()
         d_in = getattr(lock, "d_in", None)
         T = C.GATE_DOCK_HOLD_S
@@ -271,16 +272,33 @@ class Hold(Step):
         t0 = rospy.Time.now().to_sec() + 0.5          # 转头后先稳 0.5s 再算误差
         t_end = t0 + T
         ctx.hold_deadline = t_end
+        paused = getattr(ctx, "laser_pause_s", 0.)
         errs = []
         if ctx.dock is not None:
             ctx.dock["t_end"] = round(t_end, 2)
         while True:
             now = rospy.Time.now().to_sec()
+            if getattr(ctx, "laser_pause_s", 0.) != paused:
+                delay = ctx.laser_pause_s - paused
+                paused = ctx.laser_pause_s
+                t_end += delay
+                ctx.hold_deadline = t_end
+                if ctx.dock is not None:
+                    ctx.dock["t_end"] = round(t_end, 2)
+                # 只评估重新稳定后的视觉样本，保留中断前已记录的有效位置误差。
+                t0 = now
             if now >= t_end:
                 break
             ctx.hold(S)
             if now >= t0:
-                errs.append(geom.vnorm(geom.vsub(ctx.pos(), S)))
+                delta = geom.vsub(ctx.pos(), S)
+                if getattr(ctx, "laser_ref", None):
+                    status = ctx.laser_status()
+                    if status["stage"] != "dock" or status["reason"] != "正常":
+                        ctx.tick()
+                        continue
+                    delta = (*delta[:2], status["error_m"])
+                errs.append(geom.vnorm(delta))
             if now - ctx.t_log > 1.0 and errs:
                 ctx.t_log = now
                 e_med, sd = self._stats(ctx, t0, errs, d_in)

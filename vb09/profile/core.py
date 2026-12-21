@@ -143,8 +143,7 @@ CORE_KNOBS = [
          help="瞄点允许的最高高度 (相对起飞点), 同时决定安全硬顶 (+1m)"),
     dict(key="takeoff_h", type="float", unit="m", label="起飞高度", group="高度",
          min=0.5, min_why="0.5 以下起飞判定/离地检测不可靠", max=15.0,
-         warn_hi=(2.0, "起飞段是位置阶跃(没改成斜坡)，PX4 会以最大爬升率去追。"
-                       "建议 ≤2.0，再高用手动段 R 键爬升"),
+         warn_hi=(2.0, "请核对起飞净空、限速和时间预算。主动高度控制按档案限速，普通起飞由 PX4 追踪目标位置。"),
          help="起飞后先升到的高度"),
     dict(key="takeoff_max_s", type="float", unit="s", label="起飞最大时间", group="高度",
          min=1.0, help="从开始执行起飞到达到目标高度的总时限。留空使用自动预算。"),
@@ -786,7 +785,14 @@ def finalize(report, g):
       dry-run → 打印(文本或 JSON)后 exit 0
     否则把警告并进 report，返回给启动摘要用。
     """
-    height = HeightConfig.from_knobs(report["knobs"])
+    requested = HeightConfig.from_knobs(report["knobs"])
+    height = requested.for_mission("patrol_plan" in report, g.get("MISSION_MODE") == "dock"
+                                   and not g.get("GATE_DOCK_FOLLOW"))
+    if requested != height:
+        report["warnings"].append(f"未安排的巡逻或定点停靠不接管高度。生效配置为{height.hold_summary}。")
+    if height.has_hold:
+        report["lines"].append(f"{height.hold_summary} · {height.agl_surface} · "
+                               f"垂直限速 {height.agl_cruise_vz:g} m/s · {height.recovery_summary}")
     try:
         e, w = check_effective(g, protected_takeoff=height.active, patrol_mode="patrol_plan" in report)
     except Exception as ex:          # 校验自己出错 = 无法证明安全 = 拒绝起飞

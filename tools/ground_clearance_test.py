@@ -52,6 +52,23 @@ class GroundClearanceTest(unittest.TestCase):
         self.assertEqual(observation.reason, 'stale_range')
         self.assertIsNone(observation.clearance_m)
 
+    def test_interpolates_vertical_at_range_time_with_offset_and_yaw_wrap(self):
+        for t, degrees, yaw in ((10., 18, 179), (10.04, 22, -179)):
+            self.observer.add_attitude(t, quat_from_euler(0., math.radians(degrees), math.radians(yaw)))
+        self.observer.add_range(10.02, 2.)
+        obs = self.observer.snapshot(10.05)
+        self.assertTrue(obs.valid)
+        self.assertAlmostEqual(obs.attitude_skew_s, .02)  # 仍报告离最近姿态的时间差
+        angle = math.radians(20.)
+        self.assertAlmostEqual(obs.clearance_m, 2.2 * math.cos(angle) + .1 * math.sin(angle))
+
+    def test_refuses_attitude_discontinuity_and_uses_nearest_for_one_sided_samples(self):
+        self.observer.add_attitude(10., pitch(5))
+        self.observer.add_range(10.01, 2.)
+        self.assertAlmostEqual(self.observer.snapshot(10.01).beam_down_cos, math.cos(math.radians(5)))
+        self.observer.add_attitude(10.02, pitch(30))
+        self.assertEqual(self.observer.snapshot(10.02).reason, 'invalid_attitude')
+
     def test_old_message_stamp_means_stale_on_receipt(self):
         self.observer.add_range(9.0, 2.0)
         self.assertEqual(self.observer.snapshot(10.0).reason, 'stale_range')
@@ -61,6 +78,47 @@ class GroundClearanceTest(unittest.TestCase):
         self.clock.return_value = 100.21
         self.observer.add_range(10.0, 2.0)
         self.assertEqual(self.observer.snapshot(10.0).reason, 'stale_attitude')
+
+    def test_0040_expired_pair_is_a_range_gap_only_with_live_attitude(self):
+        self.observer.add_attitude(9.9905, pitch(0))
+        self.observer.add_range(10., 6.85)
+        self.observer.add_attitude(10.19, pitch(0))
+        obs = self.observer.snapshot(10.198)
+        self.assertFalse(obs.valid)
+        self.assertIsNone(obs.clearance_m)
+        self.assertEqual(obs.reason, 'stale_range')
+        self.assertAlmostEqual(obs.paired_attitude_age_s, .2075)
+        self.assertAlmostEqual(obs.latest_attitude_age_s, .008)
+        self.assertEqual(self.observer.snapshot(10.22).reason, 'stale_range')
+        self.observer.add_range(10.21, 6.85)
+        self.assertTrue(self.observer.snapshot(10.22).valid)
+
+    def test_expired_tilted_pair_is_not_a_range_only_gap(self):
+        self.observer.add_attitude(9.9905, pitch(45))
+        self.observer.add_range(10., 6.85)
+        self.observer.add_attitude(10.19, pitch(0))
+        for t in (10.188, 10.198):
+            self.assertEqual(self.observer.snapshot(t).reason, 'beam_tilt')
+
+    def test_range_gap_cannot_hide_lost_or_invalid_attitude(self):
+        self.observer.add_attitude(9.9905, pitch(0))
+        self.observer.add_range(10., 6.85)
+        for now in (10.198, 10.21):
+            self.assertEqual(self.observer.snapshot(now).reason, 'stale_attitude')
+        self.observer.add_attitude(10.19, None)
+        self.assertEqual(self.observer.snapshot(10.198).reason, 'invalid_attitude')
+        self.assertEqual(self.observer.snapshot(10.22).reason, 'invalid_attitude')
+        self.observer.add_attitude(10.22, pitch(45))
+        self.assertEqual(self.observer.snapshot(10.23).reason, 'beam_tilt')
+        self.observer.add_attitude(11., pitch(0))
+        self.assertEqual(self.observer.snapshot(10.23).reason, 'attitude_skew')
+
+    def test_fresh_range_with_old_received_pair_is_still_an_attitude_failure(self):
+        self.observer.add_attitude(10., pitch(0))
+        self.clock.return_value = 100.21
+        self.observer.add_range(10., 1.)
+        self.observer.add_attitude(10.01, pitch(0))
+        self.assertEqual(self.observer.snapshot(10.02).reason, 'stale_attitude')
 
     def test_attitude_skew_and_tilt_are_invalid(self):
         self.observer.add_range(10.0, 2.0)
