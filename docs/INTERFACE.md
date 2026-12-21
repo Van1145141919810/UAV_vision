@@ -183,6 +183,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 | `timing.csv` | 每帧 pose：`delay_ms, interval_ms, stamp_backward_count_total, last_jump_cm` |
 | `z_drop_events.log` | `z_filt - z_setpoint` 突降快照（慢降 ≥10cm/3s、快降 ≥5cm/0.5s） |
 | `gate.csv` | `GATE_LOOP_HZ`（30 Hz）：穿环/停靠/红点每拍状态、目标、σ 与检测 `diag`（列见 `vb09/flight/log.py` `GATE_CSV_COLS`） |
+| `tfmini_diag.jsonl` | TFmini 测距诊断（issue #39）：`kind=diag` 为 `/diagnostics` 1 Hz 快照（`stamp, status, raw_distance_cm, strength, age_s, frames, valid_frames, checksum_errors, discarded_backlogs, mode`）；`obs_begin/obs_reason/obs_end` 记录离地观测 valid/reason 变化与失效时长（任务环每拍采样，可捕捉 1 Hz 采样之间的 0.2–0.3 s 异常）；`summary` 为分状态计数 / 分 reason 计数 / 失效次数与最长时长。详见 `vb09/flight/tfmini_diag.py` |
 
 ---
 
