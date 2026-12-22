@@ -133,6 +133,13 @@ def start_ground_clearance(ros):
                     except Exception:
                         return None
 
+                def _opt(name, cast):
+                    # 节点侧可选字段（新节点才有：逐帧 weak_signal/saturated/out_of_range 计数）。
+                    # 旧节点没有这个 key → 记 None，**不记 0**（缺 = 不知道）。
+                    if name not in values:
+                        return None
+                    return _num(name, cast)
+
                 tfmini_diag.diag({
                     't': round(float(now), 4),
                     'stamp': round(float(stamp), 4) if stamp is not None else None,
@@ -145,6 +152,10 @@ def start_ground_clearance(ros):
                     'checksum_errors': _num('checksum_errors', int),
                     'discarded_backlogs': _num('discarded_backlogs', int),
                     'mode': values.get('mode'),
+                    # 可选字段（节点侧 PR 才有）：缺失 → None
+                    'weak_signal_frames': _opt('weak_signal_frames', int),
+                    'saturated_frames': _opt('saturated_frames', int),
+                    'out_of_range_frames': _opt('out_of_range_frames', int),
                 })
                 break
         except Exception:

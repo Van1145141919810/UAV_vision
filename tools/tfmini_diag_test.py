@@ -384,6 +384,35 @@ class GroundClearanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(summary['invalid_episodes'], 1)
         self.assertGreaterEqual(summary['obs_state_counts'].get('ok', 0), 1)
 
+    def test_optional_node_counters_recorded_or_none_when_missing(self):
+        with patch.multiple('sensor_msgs.msg', Imu=object, Range=object, create=True):
+            start_ground_clearance(self.ros)
+        callbacks = {call.args[0]: call.args[2] for call in self.ros.Subscriber.call_args_list}
+        base = [SimpleNamespace(key='frames', value='100'),
+                SimpleNamespace(key='valid_frames', value='90'),
+                SimpleNamespace(key='checksum_errors', value='0'),
+                SimpleNamespace(key='discarded_backlogs', value='0'),
+                SimpleNamespace(key='mode', value='observe')]
+        # 新节点：带三个可选计数（逐帧 weak_signal / saturated / out_of_range）
+        new_vals = base + [SimpleNamespace(key='weak_signal_frames', value='3'),
+                           SimpleNamespace(key='saturated_frames', value='1'),
+                           SimpleNamespace(key='out_of_range_frames', value='2')]
+        callbacks['/diagnostics'](SimpleNamespace(
+            header=SimpleNamespace(stamp=self.stamp(10.0)),
+            status=[SimpleNamespace(name='/tfmini_plus', message='ok', values=new_vals)]))
+        # 旧节点：没有这三个 key
+        callbacks['/diagnostics'](SimpleNamespace(
+            header=SimpleNamespace(stamp=self.stamp(11.0)),
+            status=[SimpleNamespace(name='/tfmini_plus', message='ok', values=base)]))
+        tfmini_diag.close()
+        diag = [r for r in read_jsonl(self.path) if r['kind'] == 'diag']
+        self.assertEqual(diag[0]['weak_signal_frames'], 3)
+        self.assertEqual(diag[0]['saturated_frames'], 1)
+        self.assertEqual(diag[0]['out_of_range_frames'], 2)
+        for key in ('weak_signal_frames', 'saturated_frames', 'out_of_range_frames'):
+            self.assertIn(key, diag[1])
+            self.assertIsNone(diag[1][key])          # 旧节点缺字段 → None（不是 0）
+
     def test_bad_diagnostics_message_does_not_break_reading(self):
         with patch.multiple('sensor_msgs.msg', Imu=object, Range=object, create=True):
             start_ground_clearance(self.ros)
