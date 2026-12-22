@@ -183,7 +183,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 | `timing.csv` | 每帧 pose：`delay_ms, interval_ms, stamp_backward_count_total, last_jump_cm` |
 | `z_drop_events.log` | `z_filt - z_setpoint` 突降快照（慢降 ≥10cm/3s、快降 ≥5cm/0.5s） |
 | `gate.csv` | `GATE_LOOP_HZ`（30 Hz）：穿环/停靠/红点每拍状态、目标、σ 与检测 `diag`（列见 `vb09/flight/log.py` `GATE_CSV_COLS`） |
-| `tfmini_diag.jsonl` | TFmini 测距诊断（issue #39）：`kind=diag` 为 `/diagnostics` 1 Hz 快照（`stamp, status, raw_distance_cm, strength, age_s, frames, valid_frames, checksum_errors, discarded_backlogs, mode`）；`obs_begin/obs_reason/obs_end` 记录离地观测 valid/reason 变化与失效时长（任务环每拍采样，可捕捉 1 Hz 采样之间的 0.2–0.3 s 异常）；`summary` 为分状态计数 / 分 reason 计数 / 失效次数与最长时长。详见 `vb09/flight/tfmini_diag.py` |
+| `tfmini_diag.jsonl` | TFmini 测距诊断（issue #39，PR #40）：由单一写线程落盘（控制/ROS 回调只做非阻塞入队，有界队列满时计 `dropped`；同一帧被遥测/控制重复读按 `(stamp, valid, reason)` 去重计 `deduped`，倒序样本计 `out_of_order`）。`kind=diag` = `/diagnostics` 1 Hz 快照（`stamp, status, raw_distance_cm, strength, age_s, frames, valid_frames, checksum_errors, discarded_backlogs, mode`）；`kind=sample_gap` = 相邻**不同测距时间戳**的间隔（只写 ≥0.10 s 的，同一帧重读不算新样本）；`obs_begin / obs_reason / obs_end` = 离地观测 valid/reason 变化，`obs_end.invalid_duration_s` 是**首次无效 → 恢复**的无效时长；`summary` = 分状态/分 reason 计数、`invalid_total_s/longest_invalid_s`（只算已结束段）、未恢复时 `open_invalid=true` + `open_invalid_lower_bound_s`（同钟最后观测时刻 − 首次无效）、`sample_gap_max_s`、`last_sample_age_s`、`dropped/deduped/out_of_order`。详见 `vb09/flight/tfmini_diag.py` |
 
 ---
 
