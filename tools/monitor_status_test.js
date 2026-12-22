@@ -33,6 +33,21 @@ test("preview reports static validation, simulated data and mixed sources", () =
     assert.ok($("#pv-verdict").textContent.includes(word));
 });
 
+test("preview shows profile thresholds and identifies configured sensor paths", () => {
+  const {$, run} = view();
+  run("renderPreview({ok:true, params:{STATIC_XY_STD_MAX:.0154,STATIC_Z_STD_MAX:.05}," +
+      "height_sources:{tfmini_config:'/field/node.json',clearance_config:'/flight_ctrl/ground_clearance'," +
+      "min_cm:5,max_cm:1200,reliable_min_m:.05,ground_slant_limits_m:[.05,.2]}})");
+  for (const word of ["1.54", "Z 5 cm", "node.json", "ground_clearance", "5–1200 cm", "静置斜距 0.05–0.2 m"])
+    assert.ok($("#pv-verdict").textContent.includes(word), word);
+});
+
+test("invalid profile cannot advertise fallback thresholds as effective", () => {
+  const {run} = view();
+  const notes = run("previewNotices({ok:false,exit_code:2,params:{STATIC_XY_STD_MAX:.015,STATIC_Z_STD_MAX:.03}})");
+  assert.ok(!notes.join(" ").includes("本档案静置"));
+});
+
 test("source depends on fresh telemetry, fake takes precedence", () => {
   const {run} = view();
   assert.match(run("monitorSource({mode:'fake',script_alive:true,telemetry:{}})"), /模拟数据/);
@@ -90,6 +105,59 @@ test("manual J uses live landing config, descent reports the actual controller",
   run("updateHint({phase:'descend',land:true,height_protection:hp})");
   assert.match($("#hint-t").textContent, /正在交接 PX4/);
   assert.doesNotMatch($("#hint-t").textContent, /按 L/);
+});
+
+test("laser wait replaces old review instructions and yields to landing", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run(`var paused={phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review'},
+    height_protection:{latest:{laser_hold:{paused:true, reason:'复核稳定回波',remaining_s:1.23}}}};
+    updateHint(paused)`);
+  assert.match($("#hint-t").textContent, /局部位置保持.*复核稳定回波.*1.23 s.*确认无效.*L 请求 PX4/);
+  assert.doesNotMatch($("#hint-t").textContent, /y 回车|T 恢复/);
+  run(`fx = (v,n)=>v.toFixed(n);
+    Object.assign(paused.height_protection.latest.laser_hold,{restoring:true, target_m:1.64}); updateHint(paused)`);
+  assert.match($("#hint-t").textContent, /激光恢复原高度.*目标净空 1.64 m.*确认无效.*L 请求 PX4/);
+  assert.doesNotMatch($("#hint-t").textContent, /局部位置保持|y 回车|T 恢复/);
+  run("updateHint({...paused,land:true})");
+  assert.doesNotMatch($("#hint-t").textContent, /复核稳定回波|激光恢复原高度/);
+});
+
+test("stage overrides stay visible for global preset and survive round trip", () => {
+  const {$, run} = view();
+  run(`var stages = ["agl_takeoff","agl_manual","agl_patrol","agl_dock","agl_landing"];
+    var names = [...stages, "agl_primary","agl_recovery","agl_wait_s","agl_reacquire_s"];
+    var controls = names.map(k => Object.assign($('[data-k="'+k+'"]'), {dataset:{k},value:""}));
+    document.querySelector = $;
+    $$ = q => q === "#cfg-form [data-k]" ? controls : [];
+    $("#cfg-adv").querySelectorAll = () => [];
+    SCHEMA = {knobs:names.map(key=>({key}))};
+    controls[1].value = "局部 Z"; controls[2].value = "激光定高";
+    controls[5].value = "全局"; controls[6].value = "直接处置";
+    applyTaskFilter()`);
+  assert.ok(run(`stages.every(k=>!$('.f[data-f="'+k+'"]').hidden)`));
+  assert.equal($('.f[data-f="agl_wait_s"]').hidden, true);
+  assert.equal(run("readKnobs().agl_manual"), "局部 Z");
+  assert.equal(run("readKnobs().agl_patrol"), "激光定高");
+  assert.equal(run("readKnobs().agl_takeoff"), undefined);
+  run('controls[6].value="自动续飞"; applyTaskFilter()');
+  assert.equal($('.f[data-f="agl_reacquire_s"]').hidden, false);
+  run(`nz = Number.isFinite; fx = String; drawTop = drawHeight = () => {};
+    PREVIEWS.dash.rows = () => "";
+    renderPreview({ok:true, derived:{height_protection:{agl_takeoff:"激光辅助",agl_landing:"局部 Z",
+      agl_manual:"局部 Z",agl_patrol:"激光定高",agl_dock:"局部 Z",agl_surface:"短草地",agl_recovery:"自动续飞",
+      agl_wait_s:3,agl_reacquire_s:.5,agl_loss:"请求 PX4 降落"}}})`);
+  assert.match($("#pv-env").innerHTML, /局部 Z \/ 激光定高 \/ 局部 Z.*短草地.*3 s.*0.5 s.*自动续飞.*激光辅助 \/ 局部 Z/);
+});
+
+test("laser fault in manual suppresses patrol restart and reanchor hints", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run(`updateHint({phase:'gate',gate:{seg:'manual'},patrol:{state:'patrol_handoff'},
+    mission:{stage:'patrol',state:'paused'},height_protection:{latest:{laser_hold:{fault:'断流'}}}})`);
+  const text = $("#hint-t").textContent;
+  assert.match(text, /断流.*局部 Z 手动.*J 正常降落.*L 请求 PX4/);
+  assert.doesNotMatch(text, /T 恢复|V 重设|N 切/);
 });
 
 test("dash deferral and handoff confirmation remain distinct from touchdown", () => {

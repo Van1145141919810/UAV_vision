@@ -193,6 +193,32 @@ class OperatorPanelTest(unittest.TestCase):
         self.hint["route"] = False
         self.assertNotIn("V 重设", self.show())
 
+    def test_laser_primary_and_latched_manual_fallback(self):
+        laser = dict(stage="manual", target_m=1.62, reason="正常")
+        self.t["height_protection"] = dict(latest=dict(laser_hold=laser))
+        self.assertIn("激光定高 1.62m", self.show())
+        laser.update(fault="测距断流")
+        line = self.show()
+        self.assertIn("局部 Z 手动", line)
+        self.assertNotIn("T 在 A", line)
+        self.assertIn("L 紧急降落", line)
+
+    def test_laser_wait_overrides_review_and_manual_prompts(self):
+        self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")
+        laser = dict(stage="patrol", paused=True, remaining_s=2.15, reason="复核稳定回波")
+        self.t["height_protection"] = dict(latest=dict(laser_hold=laser))
+        for seg in ("patrol_review", "manual"):
+            line = self.show(seg)
+            for part in ("局部位置保持", "2.15s", "复核稳定回波", "L 紧急降落"):
+                self.assertIn(part, line)
+            for part in ("T 在 A", "y 回车", "n 回车"):
+                self.assertNotIn(part, line)
+        laser.update(restoring=True, target_m=1.64, reason="缓慢恢复原高度")
+        line = self.show("patrol_review")
+        for part in ("激光恢复原高度", "目标净空 1.64m", "确认无效", "L 紧急降落"):
+            self.assertIn(part, line)
+        self.assertNotIn("局部位置保持", line)
+
     def test_patrol_review_is_separate_from_commit(self):
         self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")
         self.hint["back"] = True

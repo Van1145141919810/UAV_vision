@@ -38,6 +38,9 @@ def print_config_summary():
     L = rospy.loginfo
     W = rospy.logwarn
     route = live_route(F.site_report)
+    if F.height is not None and F.height.config.has_hold:
+        hc = F.height.config
+        L(f"  {hc.hold_summary} · {hc.agl_surface} · 垂直限速 {hc.agl_cruise_vz:g} m/s · {hc.recovery_summary}")
     if route:
         spec = _ms.MODE_SPECS.get(C.MISSION_MODE, {})
         L("=" * 64)
@@ -435,8 +438,8 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
 
     rospy.loginfo(f"[5/6] 检查静置时的位置波动（{C.STATIC_CHECK_S}s, "
-                  f"xy_std<{C.STATIC_XY_STD_MAX*100:.0f}cm "
-                  f"z_std<{C.STATIC_Z_STD_MAX*100:.0f}cm）")
+                  f"xy_std≤{C.STATIC_XY_STD_MAX*100:g}cm "
+                  f"z_std≤{C.STATIC_Z_STD_MAX*100:g}cm）")
     xs, ys, zs, tilts = [], [], [], []
     t_end = rospy.Time.now() + rospy.Duration(C.STATIC_CHECK_S)
     while rospy.Time.now() < t_end:
@@ -457,11 +460,11 @@ def preflight(param_get, set_mode, param_pull=None):
     rospy.loginfo(f"    xy_std={xy_std*100:.2f}cm  z_std={z_std*100:.2f}cm  "
                   f"(z peak-to-peak={((max(zs)-min(zs))*100):.1f}cm)")
     if xy_std > C.STATIC_XY_STD_MAX:
-        rospy.logerr(f"    静置水平位置波动 {xy_std*100:.2f} cm 超过 {C.STATIC_XY_STD_MAX*100:.1f} cm"
+        rospy.logerr(f"    静置水平位置波动 {xy_std*100:.2f} cm 超过 {C.STATIC_XY_STD_MAX*100:g} cm"
                      "（如确认定位正常，可在网页「高级」调大「起飞前水平波动容忍」）。")
         return False
     if z_std > C.STATIC_Z_STD_MAX:
-        rospy.logerr(f"    PX4 估算高度的静置波动 {z_std*100:.2f} cm 超过 {C.STATIC_Z_STD_MAX*100:.1f} cm。"
+        rospy.logerr(f"    PX4 估算高度的静置波动 {z_std*100:.2f} cm 超过 {C.STATIC_Z_STD_MAX*100:g} cm。"
                      "请检查定位状态（如确认气压/定位正常，可在网页「高级」调大「起飞前高度波动容忍」）。")
         return False
 
@@ -470,7 +473,7 @@ def preflight(param_get, set_mode, param_pull=None):
     # param/get 一律失败 ("PR: Unknown parameter to get")。以前 COM_OBL_ACT 没看 success,
     # 读失败时 value 是 0 → 被当成"0 = Position"放行。现在先 pull (等缓存就绪) 再读。
     try:
-        active_height = F.height is not None and F.height.config.active
+        active_height = F.height is not None and F.height.config.requires_range
         names = PX4_CHECK_PARAMS + (PX4_HEIGHT_PARAMS if active_height else ())
         optional = PX4_LOG_PARAMS + (PX4_HEIGHT_PARAMS if F.height is not None and not active_height else ())
         vals = read_px4_params(param_get, param_pull, names, optional)
@@ -519,7 +522,11 @@ def preflight(param_get, set_mode, param_pull=None):
 
     if F.height is not None:
         try:
-            F.height.preflight(vals)
+            F.height.preflight(vals, manual_start=bool(patrol) or C.GATE_MANUAL_START)
+            if patrol and F.height.config.primary_for("patrol"):
+                problem = F.height.config.patrol_range_error(patrol, F.height.limits, F.height.policy.baseline)
+                if problem:
+                    raise HeightFault(problem)
         except HeightFault as e:
             e.diagnostics.setdefault("phase", "preflight")
             est_issues = F.tele.diagnose_estimate(rospy.Time.now())

@@ -164,6 +164,54 @@ class PolicyTest(unittest.TestCase):
         self.tick(p, 13.5, 1.74, phase="takeoff", z=1.50)
         self.assertEqual(self.tick(p, 14.1, 1.74, phase="takeoff", z=1.50).state, "takeoff_reached")
 
+    def test_takeoff_0035_brakes_before_the_unchanged_ceiling(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+        p.takeoff_h, p.baseline = 7., .089
+        self.assertEqual(p.config.resolved_takeoff_max_m(7.), 7.75)
+        self.assertEqual(self.tick(p, 0, .089, phase="takeoff", z=2.177).vz, 2.)
+        self.tick(p, 1, .40, phase="takeoff", z=2.488)
+        d = self.tick(p, 7, 6.50, phase="takeoff", z=8.588, vz=.95)
+        self.assertLess(d.vz, .95)
+        self.assertEqual(d.reason, "braking")
+        self.assertGreater(d.vz, 0.)
+        # 继续上升并已触线时仍立即保护。故障报告的速度只有两位小数。
+        d = self.tick(p, 7.2, 6.696, phase="takeoff", z=8.922, vz=.951)
+        self.assertEqual((d.reason, d.vz), ("takeoff_upper_limit", 0.))
+
+    def test_braking_to_zero_cannot_hide_frozen_range_during_ascent(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+        p.takeoff_h, p.baseline = 7., .089
+        for i in range(700):
+            t = i * .02
+            z, dh = min(7.2, t * .6), min(6.94, max(0., t - .12) * .6)
+            obs = replace(observation(t - .12, p.baseline + dh), age_s=.12)
+            d = p.update(t, "takeoff", "", obs, estimate(z, .6 if z < 7.2 else 0.))
+            if d.state == "fault":
+                break
+        self.assertEqual(d.reason, "takeoff_range_stalled")
+
+    def test_laser_takeoff_brakes_with_tracking_lag_and_delayed_range(self):
+        for cap, tracking in ((2., .95), (2., 2.), (1., 1.), (.45, .45)):
+            with self.subTest(cap=cap, tracking=tracking):
+                p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=cap)
+                p.takeoff_h, p.baseline = 7., .089
+                z = vz = 0.
+                history = [0., 0., 0.]
+                for i in range(1500):
+                    # 每拍 20 ms，测距落后两拍，速度响应有 0.25 s 的一阶滞后。
+                    t = i * .02
+                    obs = replace(observation(t - .04, p.baseline + history[-3]), age_s=.04)
+                    d = p.update(t, "takeoff", "", obs, estimate(2.177 + z, vz))
+                    self.assertNotEqual(d.state, "fault", (i, z, vz, d))
+                    self.assertLessEqual(d.vz, cap)
+                    if d.state == "takeoff_reached":
+                        break
+                    vz += (min(tracking, d.vz) - vz) * .02 / .25
+                    z += vz * .02
+                    history.append(z)
+                self.assertEqual(d.state, "takeoff_reached")
+                self.assertAlmostEqual(z, 7., delta=p.takeoff_tolerance)
+
     def test_configured_takeoff_speed_and_total_deadline(self):
         p = self.policy(agl_takeoff="激光辅助", agl_vz_max=0.45,
                         agl_takeoff_vz_max=1.0, takeoff_max_s=8.0)
@@ -220,6 +268,150 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(p.takeoff_lifted)
         d = self.tick(p, 4.2, .43, phase="takeoff", z=.19)
         self.assertEqual(d.reason, "height_motion_reversed")
+
+    def test_takeoff_0037_stops_ascending_while_rechecking_and_cannot_reset_guard(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        d = self.tick(p, 1., 1.07, phase="takeoff", z=1.17)
+        self.assertEqual((d.state, d.reason, d.vz), ("laser_takeoff", "checking_height_motion", 0.))
+        d = self.tick(p, 1.21, 1.07, phase="takeoff", z=1.17)
+        self.assertEqual(d.reason, "height_motion_disagrees")
+
+    def test_transient_disagreement_requires_settled_distinct_samples(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_max_m=4.)
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        for t, dz, dh, vz in ((1., 1.17, .83, 1.3), (1.02, 1.19, .96, 1.3), (1.2, 1.2, 1.2, 0.)):
+            d = self.tick(p, t, .24 + dh, phase="takeoff", z=dz, vz=vz)
+            self.assertEqual((d.reason, d.vz), ("checking_height_motion", 0.))
+        d = p.update(1.22, "takeoff", "", observation(1.2, 1.44), estimate(z=1.2))
+        self.assertEqual(d.vz, 0.)
+        self.assertGreater(self.tick(p, 1.24, 1.44, phase="takeoff", z=1.2).vz, 0.)
+
+    def test_recheck_does_not_accept_replay_or_unsettled_range(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        for i, (stamp, dh) in enumerate(((1., .83), (.90, .83), (.92, .96), (.94, .96), (1.1, .96), (1.12, 1.11))):
+            d = p.update(1. + .02 * i, "takeoff", "", observation(stamp, .24 + dh), estimate(z=1.17))
+            self.assertEqual(d.reason, "checking_height_motion")
+        self.assertGreater(self.tick(p, 1.14, 1.36, phase="takeoff", z=1.17).vz, 0.)
+
+    def test_bootstrap_uses_the_on_ground_time_origin_for_paired_motion(self):
+        p = self.boot_policy()
+        p.takeoff_sample = lambda t: ((t - 100.) * .16, (t - 100.) * .16, 0)
+        for i in range(101):
+            t, z = i * .02, i * .02 * .16
+            laser = observation(t, .15 + z, .05 + z) if t >= 1.1 else observation(t, None)
+            d = p.update(t, "takeoff", "", laser, estimate(z=z, vz=.16), observation(t, .15 + z))
+            self.assertNotEqual(d.state, "fault", d)
+        self.assertEqual(d.state, "laser_takeoff")
+        self.assertAlmostEqual(p.takeoff_comparison["paired_dz_m"], .32)
+
+    def test_takeoff_aligned_local_and_vins_increments_do_not_rebase_local_control(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        tele = Telemetry()
+        p.takeoff_sample = tele.takeoff_sample
+        # 故意给局部 Z 增加固定零偏，给激光 0.16 s 时延。
+        def rise(t):
+            return max(0., t - 100.2) + max(0., t - 100.6)
+
+        for i in range(51):
+            t = 100. + .02 * i
+            z = rise(t)
+            pose = PoseStamped()
+            pose.header.stamp = rospy.Time(t)
+            pose.pose.position.z = z + 2.2
+            pose.pose.orientation.w = 1.
+            vins = SimpleNamespace(header=SimpleNamespace(stamp=rospy.Time(t), frame_id="world"),
+                                   pose=SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(z=z-8.))))
+            with patch.object(rospy.Time, "now", return_value=rospy.Time(t)):
+                tele.set_pose(pose)
+                tele.set_vins_odom(vins)
+            if i >= 8:
+                dh = rise(t - .16)
+                d = self.tick(p, t - 100.16, .24 + dh, phase="takeoff", z=z + 2.2)
+                self.assertEqual(d.state, "laser_takeoff", (t, d, p.takeoff_comparison))
+        self.assertTrue(p.takeoff_comparison["used_pair"])
+        self.assertAlmostEqual(p.takeoff_comparison["paired_dz_m"], .88)
+        self.assertAlmostEqual(p.takeoff_comparison["vins_dz_m"], .88)
+        self.assertAlmostEqual(p.takeoff_comparison["latest_dz_m"], 1.2)
+        self.assertIsNone(tele.takeoff_sample(101.01)[0])
+        # 序列回退后不能跨重置插值。
+        with patch.object(rospy.Time, "now", return_value=rospy.Time(100.35)):
+            pose.header.stamp = rospy.Time(100.35)
+            tele.set_pose(pose)
+        self.assertIsNone(tele.takeoff_sample(100.4)[0])
+
+    def test_takeoff_multirate_smooth_climb_with_delayed_range(self):
+        def rise(t):
+            return max(0., t) ** 2 if t < 1. else 2. * t - 1.
+
+        for rate in (8, 10, 15):
+            p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+            p.takeoff_h = 7.
+            local, vision = devices._HeightWindow(), devices._HeightWindow()
+            p.takeoff_sample = lambda s: (local.at(s), vision.at(s), (local.epoch, vision.epoch))
+            paired = False
+            # 600 Hz 离散时基；位姿 15 Hz，测距 30 Hz，发布 50 Hz。
+            for i in range(-300, 1000):
+                t = i / 600.
+                if i % 40 == 0:
+                    local.add(100. + t, rise(t) + 2.2, 100. + t)
+                if i % (600 // rate) == 0:
+                    vision.add(100. + t, rise(t) - 8., 100. + t, vision=True)
+                if i % 12 or i < -120:
+                    continue
+                measured = (i // 20 * 20) / 600. - .16
+                obs = replace(observation(measured, .24 + rise(measured)), age_s=t - measured)
+                est = estimate(2.2 + rise(i // 40 * 40 / 600.), max(0., min(2., 2. * t)))
+                d = p.update(t + .2, "takeoff", "", obs, est)
+                self.assertNotEqual(d.state, "fault", (rate, t, d, p.takeoff_comparison))
+                c = p.takeoff_comparison
+                if abs(c["latest_dz_m"] - c["range_dh_m"]) > .25 and c["used_pair"]:
+                    paired = True
+            self.assertTrue(paired, rate)
+            self.assertEqual(vision.epoch, 0)
+            vision.add(101.75, 0., 101.75, vision=True)
+            self.assertGreater(vision.epoch, 0)
+
+    def test_takeoff_time_pair_rejects_broken_streams_and_no_extrapolation(self):
+        window = devices._HeightWindow()
+        window.add(1., .10, 1.)
+        window.add(1.10, .16, 1.11)
+        self.assertAlmostEqual(window.at(1.05), .13)
+        self.assertIsNone(window.at(1.11))
+        for t, z, received in ((1.10, .16, 1.11), (1.12, 1., 1.12), (1.60, 1., 1.60),
+                               (1.62, float("nan"), 1.62)):
+            epoch = window.epoch
+            window.add(t, z, received, vision=True)
+            self.assertGreater(window.epoch, epoch)
+        self.assertIsNone(window.at(1.60))
+
+    def test_vins_reversal_or_conflict_is_not_corroboration(self):
+        for vins in (-.105, .02):
+            p = self.policy(agl_takeoff="激光辅助")
+            p.takeoff_sample = lambda t: (0., 0., 0) if t == 100. else (.29, vins, 0)
+            for t, dz in ((0., 0.), (.3, .12), (.5, .14)):
+                self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+            d = self.tick(p, .6, .38, phase="takeoff", z=.40)
+            self.assertFalse(p.takeoff_comparison["used_pair"])
+            self.assertEqual(d.reason, "checking_height_motion")
+
+    def test_takeoff_alignment_keeps_gross_disagreement_and_vins_counterevidence(self):
+        for latest, vins in ((.95, .42), (.73, .73)):
+            p = self.policy(agl_takeoff="激光辅助")
+            p.takeoff_sample = lambda t: (0., 0., 0) if t == 100. else (.42, vins, 0)
+            self.tick(p, 0., .24, phase="takeoff", z=0.)
+            self.tick(p, .3, .66, phase="takeoff", z=.42)
+            d = self.tick(p, .6, .66, phase="takeoff", z=latest)
+            if latest == .95:
+                self.assertEqual(d.reason, "height_motion_disagrees")
+            else:
+                self.assertEqual(d.vz, 0.)
+                self.assertEqual(self.tick(p, .81, .66, phase="takeoff", z=latest).reason,
+                                 "height_motion_disagrees")
 
     def test_takeoff_disagreement_recovers_briefly_but_sustained_disagreement_faults(self):
         p = self.policy(agl_takeoff="激光辅助")
@@ -525,6 +717,21 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
         self.assertEqual(control.latest["effective"]["vz"], .45)
 
+    def test_local_takeoff_checks_measured_manual_laser_handoff_only(self):
+        # 1.50 m 起飞、0.10 m 静置、0.15 m 余量，接管至少需要超过 1.75 m 的装机上限。
+        manual = HeightConfig(agl_manual="激光定高", agl_takeoff_max_m=1.)
+        self.assertFalse(manual.active)
+        for cfg, upper, start, reject in ((manual, 1.55, True, True), (manual, 1.75, True, True),
+                                         (manual, 1.76, True, False), (manual, 1.55, False, False),
+                                         (HeightConfig(agl_dock="激光定高"), 1.55, True, False)):
+            with self.subTest(upper=upper, stage=cfg.hold_summary, manual_start=start):
+                samples = Mock(side_effect=[observation(t, .1) for t in (0., .25, .50)])
+                source = GroundClearanceInput(samples, (.05, upper), (.05, .20))
+                control = HeightControl(cfg, source, lambda _: estimate(z=0.))
+                with patch("vb09.flight.height_control.time.sleep"), \
+                        (self.assertRaisesRegex(HeightFault, "手动激光") if reject else nullcontext()):
+                    control.preflight(PX4_SETTINGS, manual_start=start)
+
     def test_slant_rounding_does_not_allow_blind_range_or_bypass_flight_limits(self):
         for slant, clearance, reason in ((.04, .05, "below_reliable_slant"),
                                           (.05, .0492, "below_calibrated_range")):
@@ -567,6 +774,20 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertEqual(control.policy.baseline, .15)
         self.assertTrue(control.policy.bootstrap_pending)
         primary.assert_not_called()
+
+    def test_laser_takeoff_keeps_local_ceiling_guard_even_at_zero_demand(self):
+        cfg = HeightConfig(agl_takeoff="激光辅助")
+        source = GroundClearanceInput(lambda: self.obs, (.05, 12.))
+        for last_dh in (6.94, 5.30):
+            with patch.object(C, "TAKEOFF_HEIGHT", 7.):
+                c = HeightControl(cfg, source, lambda _: self.estimate)
+            c.policy.initialize(estimate(z=.42), .089)
+            for t, dz, vz in ((0., 0., 0.), (.5, .25, .55), (.8, .40, .55), (12., 6.94, .55)):
+                self.obs = replace(observation(t, .089 + (last_dh if t == 12. else dz)), age_s=.12)
+                self.estimate = estimate(.42 + dz, vz)
+                with patch("vb09.flight.height_control.time.monotonic", return_value=t):
+                    c.publish(self.pub, self.sp, "takeoff", "", None, False, 7.5)
+            self.assertEqual(c.latest["decision"]["reason"], "local_z_ceiling_margin")
 
     def test_local_z_takeoff_is_velocity_limited_and_agl_ceiling_stops_climb(self):
         self.obs = observation(0, .24)
@@ -973,6 +1194,65 @@ class WebProfileTest(unittest.TestCase):
             self.assertTrue(legacy["ok"], legacy)
             self.assertNotIn("height_protection", legacy["derived"])
 
+    def test_preview_reports_both_external_range_conflicts_without_rewriting(self):
+        script = str(ROOT / "stage14_mission.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tf, gc = Path(tmp) / "sensor custom.json", Path(tmp) / "floor custom.yaml"
+            data = json.loads((ROOT / "config/tfmini_plus.json").read_text())
+            data["min_distance_cm"] = 1
+            tf.write_text(json.dumps(data))
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.005, 12]\nreliable_slant_min_m: 0.005\n")
+            args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=True,
+                                   tfmini_config=str(tf), ground_clearance_config=str(gc))
+            knobs = {"mode": "停靠", "agl_takeoff": "激光辅助"}
+            r = launcher.preview_config(args, knobs, [])
+            self.assertFalse(r["ok"])
+            for part in (str(tf), str(gc), "min_distance_cm=1", "0.005", "0.05"):
+                self.assertIn(part, " ".join(r["errors"]))
+            self.assertEqual(json.loads(tf.read_text()), data)
+            self.assertTrue(launcher.preview_config(args, {"mode": "停靠"}, [])["ok"])
+            data["min_distance_cm"] = 5
+            tf.write_text(json.dumps(data))
+            gc.write_text((ROOT / "config/ground_clearance.yaml").read_text())
+            r = launcher.preview_config(args, knobs, [])
+            self.assertTrue(r["ok"], r.get("errors"))
+            self.assertEqual(r["height_sources"]["tfmini_config"], str(tf))
+            self.assertEqual(r["height_sources"]["clearance_config"], str(gc))
+
+    def test_web_detects_unusable_static_windows_and_keeps_ros_priority(self):
+        script = str(ROOT / "stage14_mission.py")
+        knobs = {"mode": "停靠", "agl_takeoff": "激光辅助"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tf, gc = Path(tmp) / "sensor.json", Path(tmp) / "custom.yaml"
+            data = json.loads((ROOT / "config/tfmini_plus.json").read_text())
+            data["min_distance_cm"] = 25
+            tf.write_text(json.dumps(data))
+            args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=True,
+                                   tfmini_config=str(tf), ground_clearance_config=str(gc))
+            base = "enabled: true\ncontrol_limits_m: [0.05, 12]\n"
+            for limits, expected in (("", "ground_slant_limits_m"), ("[0.005, 0.20]", "独立近距参考"),
+                                     ("[0.05, 0.20]", "无交集")):
+                gc.write_text(base + ("ground_slant_limits_m: " + limits if limits else ""))
+                r = launcher.preview_config(args, knobs, [])
+                self.assertFalse(r["ok"])
+                self.assertIn(expected, " ".join(r["errors"]))
+            args.fake = False
+            gc.write_text(base + "reliable_slant_min_m: 0.005\n")
+            run = subprocess.run
+
+            def ros(command, **kw):
+                if command[:2] == ["rosparam", "get"]:
+                    return SimpleNamespace(returncode=0, stdout=base + "ground_slant_limits_m: [0.25, 0.30]")
+                return run(command, **kw)
+
+            with patch.object(launcher.shutil, "which", return_value="rosparam"), \
+                    patch.object(launcher.subprocess, "run", side_effect=ros):
+                r = launcher.preview_config(args, knobs, [])
+            self.assertTrue(r["ok"], r.get("errors"))
+            self.assertEqual(r["clearance_source"], "ros")
+            for part in (str(gc), "0.005", "0.05"):
+                self.assertIn(part, " ".join(r["warnings"]))
+
     def test_web_takeoff_checks_installed_range_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = str(ROOT / "stage14_mission.py")
@@ -992,6 +1272,33 @@ class WebProfileTest(unittest.TestCase):
             self.assertEqual(launcher.regen_launcher(args, body)[0], 422)
             self.assertFalse(Path(args.launcher).exists())
 
+    def test_web_local_takeoff_checks_manual_laser_handoff_before_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            gc = Path(tmp) / "airframe.yaml"
+            args = SimpleNamespace(sites_dir=tmp, task="gate", script=script, scripts={"gate": script},
+                                   launcher=str(Path(tmp) / "fly.sh"), fake=True, ground_clearance_config=str(gc))
+            knobs = dict(mode="停靠", target="红点", agl_manual="激光定高", takeoff_h=1.5)
+            body = {"name": "manual_range", "knobs": knobs, "launcher": True}
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.05, 1.55]\nground_slant_limits_m: [0.05, 0.20]\n")
+            result = launcher.preview_config(args, knobs, [])
+            self.assertFalse(result["ok"])
+            self.assertIn("手动激光", result["errors"][0])
+            self.assertEqual(launcher.save_site(args, body)[0], 422)
+            self.assertFalse(Path(args.launcher).exists())
+            self.assertFalse((Path(tmp) / "manual_range.conf").exists())
+            # 使用最终生效高度，局部 Z 起飞不套用激光起飞限速和上限。
+            ok = launcher.dry_run(args, dict(knobs, agl_takeoff_max_m=1.), ["TAKEOFF_HEIGHT=1.0"])
+            self.assertTrue(ok["ok"], ok.get("errors"))
+            self.assertNotIn("TAKEOFF_VZ_MAX", ok["derived"]["speeds"])
+            later = dict(knobs, agl_manual="局部 Z", agl_dock="激光定高")
+            self.assertTrue(launcher.dry_run(args, later, [])["ok"])
+            self.assertTrue(launcher.dry_run(args, knobs, ["GATE_MANUAL_START=False"])["ok"])
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.05, 1.8]\nground_slant_limits_m: [0.05, 0.20]\n")
+            borderline = launcher.dry_run(args, knobs, [])
+            self.assertTrue(borderline["ok"], borderline.get("errors"))
+            self.assertIn("手动激光", " ".join(borderline["warnings"]))
+
     def test_web_uses_ros_range_and_effective_takeoff_height(self):
         script = str(ROOT / "stage14_mission.py")
         args = SimpleNamespace(task="gate", script=script, scripts={"gate": script})
@@ -1001,12 +1308,13 @@ class WebProfileTest(unittest.TestCase):
         def run_with_ros_params(command, **kwargs):
             if command[:2] == ["rosparam", "get"]:
                 self.assertEqual(command[2], "/flight_ctrl/ground_clearance")
-                return SimpleNamespace(returncode=0, stdout="enabled: true\ncontrol_limits_m: [0.08, 2.0]")
+                return SimpleNamespace(returncode=0, stdout="enabled: true\ncontrol_limits_m: [0.08, 2.0]\n"
+                                       "ground_slant_limits_m: [0.05, 0.20]\n")
             return run(command, **kwargs)
 
         with patch.object(launcher.shutil, "which", return_value="rosparam"), \
                 patch.object(launcher.subprocess, "run", side_effect=run_with_ros_params):
-            self.assertTrue(launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.8"])["ok"])
+            self.assertTrue(launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.79"])["ok"])
             preview = launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.85"])
             self.assertFalse(preview["ok"])
             self.assertIn("装机净空上限 2 m（/flight_ctrl/ground_clearance）", preview["errors"][0])
